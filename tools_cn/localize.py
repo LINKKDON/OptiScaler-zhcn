@@ -138,6 +138,32 @@ def process_line(line: str, in_block: bool):
     return "".join(out), in_block
 
 
+def _skip_continued(text: str, j: int) -> int:
+    """Return the index just past a literal continued by backslash-newline.
+
+    j is where scan_runs() stopped reading the literal on its own line: the
+    backslash of a continuation, or the newline / end of text of a literal
+    that is simply unterminated. Only the first case is followed onto the
+    next lines, up to the closing quote, so the tail of the literal is never
+    scanned as code (a quote in it would open a phantom literal). In the
+    second case scanning resumes at j, as before.
+    """
+    n = len(text)
+    if text[j:j + 1] != "\\":
+        return j
+    while j < n:
+        ch = text[j]
+        if ch == "\\":
+            j += 2  # an escape, or the backslash-newline itself
+            continue
+        if ch == '"':
+            return j + 1
+        if ch == "\n":
+            return j  # the continued line ends unterminated: give up here
+        j += 1
+    return n
+
+
 def scan_runs(text: str) -> list:
     """Group the string literals of C++ source into runs of adjacent literals.
 
@@ -150,6 +176,8 @@ def scan_runs(text: str) -> list:
     A literal that does not close on its own line (backslash-newline
     continuation) is left out entirely: process_line() works per line and
     could not rewrite it either, so joining it could swallow a line.
+    Scanning resumes after its closing quote on a later line, so nothing
+    inside it is read as code; literals after it start a new run.
     """
     runs, cur = [], []
     glue = False
@@ -183,7 +211,7 @@ def scan_runs(text: str) -> list:
                     runs.append(cur)
                 cur = []
                 glue = False
-                i = j
+                i = _skip_continued(text, j)
                 continue
             lit = (i, j, decode_c(text[i + 1:j - 1]))
             if cur and glue:
@@ -690,11 +718,24 @@ def _error(message: str) -> None:
 # --------------------------------------------------------------------------- #
 # printf / std::format style conversion specifiers. "%%" is a literal percent
 # sign, not a conversion, and is therefore not counted.
+# "100% is" and "50% of" read like "% i" / "% o" with the space flag. A match
+# with that flag followed by another letter is taken as prose and not counted
+# (see _conversions()). Known blind spot: "% dms" is skipped as well although
+# printf reads it as "% d" + "ms"; no dictionary key is written that way.
 CONV_RE = re.compile(r"%(?:%|[-+ 0#']*[0-9]*(?:\.[0-9]+)?(?:hh|h|ll|l|j|z|t|L)?[diouxXeEfFgGaAcspn])")
 
 
 def _conversions(text: str) -> list:
-    return [m.group(0) for m in CONV_RE.finditer(text) if m.group(0) != "%%"]
+    found = []
+    for m in CONV_RE.finditer(text):
+        spec = m.group(0)
+        if spec == "%%":
+            continue
+        after = text[m.end():m.end() + 1]
+        if " " in spec and after.isascii() and after.isalpha():
+            continue
+        found.append(spec)
+    return found
 
 
 def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
@@ -950,11 +991,15 @@ def measure_coverage(menu: Path, dict_path: Path) -> dict:
 
 
 def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
-                 max_drop: int) -> int:
+                 max_drop: int, report_only: bool = False) -> int:
     """Print one machine-readable coverage line and enforce the drop budget.
 
     Exit codes: 0 = fine (possibly with a ::warning::), 1 = the drop budget was
     exceeded, 2 = the baseline or dictionary could not be read.
+    With report_only the numbers are printed and written the same way, but
+    once they are measured nothing is judged and the exit code is 0 (builds
+    of an older upstream tag sit below the master baseline by nature);
+    an unreadable dictionary or baseline still exits 2.
     """
     try:
         data = measure_coverage(menu, dict_path)
@@ -1013,7 +1058,8 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
                    baseline_percent=baseline_percent,
                    baseline_total=baseline_total,
                    percent_delta=percent_delta,
-                   upstream_sha=upstream_sha, max_drop=max_drop)
+                   upstream_sha=upstream_sha, max_drop=max_drop,
+                   report_only=report_only)
     if json_path is not None:
         out = Path(json_path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1021,6 +1067,11 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
                        encoding="utf-8", newline="\n")
         print(f"  wrote {out}")
 
+    if report_only:
+        print(f"  report only: the baseline tracks upstream master, so delta "
+              f"{delta:+d} and percent_delta {percent_delta:+} are for reference "
+              "only; nothing is gated")
+        return 0
     if delta < -max_drop:
         _error(f"translation coverage dropped by {-delta} keys (baseline "
                f"{baseline}, actual {data['translated']}); upstream reworded the "
@@ -1257,6 +1308,11 @@ def main() -> int:
     ap.add_argument("--max-drop", type=int, default=20,
                     help="with --coverage: how many keys may be lost before this "
                          "becomes a hard failure (default: 20)")
+    ap.add_argument("--report-only", action="store_true",
+                    help="with --coverage: print and write the numbers without "
+                         "judging them and exit 0 (builds of an older upstream "
+                         "tag; the baseline tracks master); an unreadable "
+                         "dictionary or baseline still exits 2")
     ap.add_argument("--drift-report", type=Path,
                     help="write a markdown report of dead dictionary keys (with the "
                          "closest new upstream text) and untranslated literals; "
@@ -1272,6 +1328,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.todo_json is not None and args.drift_report is None:
         ap.error("--todo-json needs --drift-report")
+    if args.report_only and not args.coverage:
+        ap.error("--report-only needs --coverage")
 
     tools = args.tools.resolve()
     DICT_PATH = tools / "dict_v10.json"
@@ -1298,7 +1356,7 @@ def main() -> int:
         rc = 0
         if args.coverage:
             rc = run_coverage(MENU, DICT_PATH, args.baseline, args.coverage_json,
-                              args.max_drop)
+                              args.max_drop, args.report_only)
         if args.drift_report:
             # Advisory only: a broken report must never change the verdict.
             try:

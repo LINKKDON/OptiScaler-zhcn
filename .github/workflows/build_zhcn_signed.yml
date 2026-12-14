@@ -266,7 +266,7 @@ jobs:
           # naturally sits below it, so for those builds the gate only reports.
           $gate = @()
           if ($env:UPSTREAM_REF -and $env:UPSTREAM_REF -ne "master") {
-            $gate = @('--max-drop', '1000000')
+            $gate = @('--report-only')
             Write-Host "upstream_ref $($env:UPSTREAM_REF): coverage is reported, not gated (the baseline tracks master)"
           }
           python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json --drift-report dist/drift-report.md --todo-json dist/todo.json @gate
@@ -297,6 +297,11 @@ jobs:
               '',
               '基线文件是「不许静默倒退」的锚，不是「必须持平」的锁：上游删词导致 translated 变小属正常，人工确认后主动更新 `tools_cn/coverage-baseline.json` 即可。'
             )
+            if ($c.report_only) {
+              # Put the note first, so nobody reads the table as a verdict.
+              $note = ('> 本次构建的是上游 `{0}`。基线按 master 记录，下面的基线和 delta 只是对照 master 的参考值，不作拦截。' -f $env:UPSTREAM_REF)
+              $lines = @($lines[0], '', $note) + $lines[1..($lines.Count - 1)]
+            }
             $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
             # Two independent signals, and only one of them can fail the build:
             #   delta         = translated - baseline. Falling below -20 is fatal
@@ -307,7 +312,7 @@ jobs:
             #                   strings nobody has translated yet. That is normal
             #                   drift, so localize.py only emits a ::warning:: and
             #                   still exits 0. Never turn it into a failure here.
-            if ($pdelta -lt -5.0 -and $delta -ge -20) {
+            if (-not $c.report_only -and $pdelta -lt -5.0 -and $delta -ge -20) {
               $added = [int]$c.total - [int]$c.baseline_total
               '> 注意：覆盖率从 {0}% 降到 {1}%（上游新增 {2} 条未翻译字面量）。' -f $c.baseline_percent, $c.percent, $added |
                 Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
@@ -974,8 +979,14 @@ jobs:
             $c = Get-Content -Raw dist/coverage.json | ConvertFrom-Json
             $delta = [int]$c.delta
             $sign = if ($delta -gt 0) { "+$delta" } else { "$delta" }
-            $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%），基线 {3}（{4}）" -f `
-              $c.translated, $c.total, $c.percent, $c.baseline, $sign)
+            if ($c.report_only) {
+              $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%）；对照 master 基线 {3}（{4}），仅供参考" -f `
+                $c.translated, $c.total, $c.percent, $c.baseline, $sign)
+            }
+            else {
+              $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%），基线 {3}（{4}）" -f `
+                $c.translated, $c.total, $c.percent, $c.baseline, $sign)
+            }
           }
           else {
             $env:COVERAGE = "覆盖率数据缺失（dist/coverage.json 未生成），见构建日志"

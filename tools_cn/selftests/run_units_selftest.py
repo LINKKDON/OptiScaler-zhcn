@@ -135,6 +135,35 @@ check(n3 == 1 and '"甲乙" "" "c"' in out3, f"overlapping keys: the first stret
 check(L._stretch_hits(["a", "b", "c"], L.DICT) == [(0, 2)],
       "coverage walks overlapping keys the same way as the injection")
 
+# A literal continued with backslash-newline is skipped up to its closing
+# quote on the next line: the literals after it there still form one run,
+# and nothing inside it is read as code.
+cont = 'T("Cont\\\ninued" "x" "y");\n'
+check(joined_runs(cont) == ["xy"],
+      f"literals after a continued one form their own run ({joined_runs(cont)})")
+L.DICT = {"xy": "甲乙"}
+out4, n4 = L.apply_units(cont)
+check(n4 == 1 and 'T("Cont\\\ninued" "甲乙" "");' in out4,
+      "a run after a continued literal is translated, the literal itself is kept")
+
+# check_dict: "100% is" / "50% of" are prose, not "% i" / "% o" conversions
+# with the space flag; "% d" followed by a non-letter still is one.
+check(L._conversions("Close to 100% is what you want") == [], "'100% is' is not a conversion")
+check(L._conversions("50% of frames, 100% speed") == [],
+      "'50% of' and '100% speed' are not conversions")
+check(L._conversions("% d items, %5.1f ms, 100%%") == ["% d", "%5.1f"],
+      "real conversions are still found")
+with tempfile.TemporaryDirectory() as tmp:
+    good = Path(tmp) / "good.json"
+    good.write_text(json.dumps({"Close to 100% is fine": "接近 100%% 就好",
+                                "%d of %s": "%d / %s"}, ensure_ascii=False),
+                    encoding="utf-8", newline="\n")
+    bad = Path(tmp) / "bad.json"
+    bad.write_text(json.dumps({"Got %d frames": "收到若干帧"}, ensure_ascii=False),
+                   encoding="utf-8", newline="\n")
+    check(L.check_dict(good) == 0, "check_dict accepts '100% is' translated as '100%%'")
+    check(L.check_dict(bad) == 1, "check_dict still rejects a dropped %d")
+
 if failures:
     print(f"units selftest FAILED ({len(failures)} check(s))")
     sys.exit(1)
