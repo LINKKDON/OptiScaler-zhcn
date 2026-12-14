@@ -371,7 +371,7 @@ def source_missing_message() -> str:
         "ERROR: no usable CJK source font found.\n"
         f"  tried: {BUNDLED_SOURCE}\n"
         f"  tried: {DEFAULT_SOURCE_WINDOWS}\n"
-        "  Fix: commit the ~551 KB subset as tools_cn/msyh_cjk.ttf "
+        "  Fix: commit the ~592 KB subset as tools_cn/msyh_cjk.ttf "
         "(generate it once on a Windows box with:\n"
         "        python tools_cn/build_font.py --source C:\\Windows\\Fonts\\msyh.ttc "
         "--ttf-out tools_cn/msyh_cjk.ttf)\n"

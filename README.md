@@ -76,7 +76,7 @@ LINKKDON/OptiScaler-zhcn （本仓库：只有 tools_cn/ + .github/workflows/ + 
 - Visual Studio 2022，装「使用 C++ 的桌面开发」工作负载（需要 MSVC v143 与 Windows SDK）
 - Python 3.10+
 - 7-Zip（`7z` 在 `PATH` 里）
-- 中文字体：`tools_cn/msyh_cjk.ttf` **已随仓库提交**（551 KB 子集），无需额外准备。若它缺失，`build_font.py` 才会退回系统字体 `C:\Windows\Fonts\msyh.ttc`（本地开发机通常有，但 CI runner 不保证有）。
+- 中文字体：`tools_cn/msyh_cjk.ttf` **已随仓库提交**（592 KB 子集），无需额外准备。若它缺失，`build_font.py` 才会退回系统字体 `C:\Windows\Fonts\msyh.ttc`（本地开发机通常有，但 CI runner 不保证有）。
 
 `build_font.py` 的字体查找顺序是三级 fallback：
 
@@ -127,8 +127,10 @@ python tools_cn/build_font.py --check             # 只做字典字符覆盖校�
 python tools_cn/localize.py --check-dict --tools tools_cn
 python tools_cn/localize.py --repo src --tools tools_cn --verify    # 复检注入结果（只读）
 python tools_cn/localize.py --repo src --tools tools_cn --coverage --baseline tools_cn/coverage-baseline.json
+python tools_cn/localize.py --repo src --tools tools_cn --drift-report drift.md   # 失效 key 与未翻译单元清单（只读）
 python tools_cn/verify_binary.py --dll <编译出的 OptiScaler.dll> --expect-utf8 重投影设置
-python tools_cn/selftests/run_drift_selftest.py   # 锚点漂移回归（8 例）
+python tools_cn/selftests/run_drift_selftest.py   # 锚点漂移回归（11 例）
+python tools_cn/selftests/run_units_selftest.py   # 整句 key 与漂移报告自测
 python tools_cn/localize_ini.py --ini tools_cn/sample_OptiScaler.ini --check --out <临时文件>
 python tools_cn/localize_ini.py --ini <上游 OptiScaler.ini> --report    # 还有多少注释未译
 python tools_cn/localize_ini.py --ini <上游 OptiScaler.ini> --lint-dict # 字典里有没有多余/过期键
@@ -147,7 +149,7 @@ python tools_cn/localize_ini.py --ini <上游 OptiScaler.ini> --lint-dict # 字�
 | --- | --- | --- |
 | `build_zhcn.yml` (`Build Chinese (Auto)`) | 每天 06:00 UTC 定时；也可手动 dispatch（`force` 勾上则强制重建） | 检查上游是否更新；有更新就编译并发布未签名 Release |
 | `build_zhcn_signed.yml` (`Build Chinese (Signed)`) | 仅手动 dispatch | 同上，额外用构建期生成的自签名证书给 `OptiScaler.dll` 签名，发布签名版 Release |
-| `ci-check.yml` (`CI`) | 本仓库 push / PR | 秒级自检：py_compile、stb 往返、锚点漂移回归、`verify_binary.py` 自测、`verify_signature.py` 自测、字典校验、ini 校验、覆盖率基线形状、YAML 可解析、无 BOM/CRLF/tab |
+| `ci-check.yml` (`CI`) | 本仓库 push / PR | 秒级自检：py_compile、stb 往返、锚点漂移回归、整句 key 自测、`verify_binary.py` 自测、`verify_signature.py` 自测、字典校验、ini 校验、覆盖率基线形状、YAML 可解析、无 BOM/CRLF/tab |
 
 ### 手动 dispatch 的两个输入
 
@@ -179,19 +181,25 @@ python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage \
   --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json
 ```
 
-输出一行机器可读的 `coverage: translated=1223 total=1783 percent=68.6 baseline=1223 delta=0`，然后按 `delta` 判：
+输出一行机器可读的 `coverage: translated=1393 total=1946 percent=71.6 baseline=1393 delta=0`，然后按 `delta` 判：
 
 | `delta` | 行为 |
 | --- | --- |
 | `>= 0` | 通过 |
-| `-20 < delta < 0` | `::warning::`，构建继续 |
-| `delta <= -20` | `::error::` + 构建失败 |
+| `-20 <= delta < 0` | `::warning::`，构建继续 |
+| `delta < -20` | `::error::` + 构建失败 |
+
+填了 `upstream_ref`（构建旧 tag）时只报告、不拦截：基线跟着 master 记录，旧 tag 的 `translated` 本来就会低于它，拦下来没有意义。漂移报告照样生成。
 
 数字同时写进 Step Summary（中文 markdown 表格）与 Release 说明的「汉化覆盖率」一节。
 
+同一步还会带上 `--drift-report dist/drift-report.md`，把漂移报告追加到 Step Summary。报告列出两类内容：一是在这份上游里失效、但能找到相近新原文的 key（附旧译文，基本就是「上游改了措辞」的清单）；二是所有未翻译单元。报告只作参考，不影响构建结果。护栏拦下构建时，照着报告补字典即可。
+
+**整句 key**：上游常把一句提示拆成几行相邻字面量（`"a\n" "b\n" "c"`，C++ 会把它们拼成一个字符串）。字典的 key 既可以是单个字面量，也可以是这几段拼起来的整句。注入时先按整句替换：第一段换成整句译文，其余段换成 `""`，行数不变。剩下的字面量再逐段替换。漂移报告里的未翻译单元已经按整句列出，直接复制那个 JSON 字符串当 key 即可。统计覆盖率时，一条整句 key 按它覆盖的段数计数，所以把片段 key 合并成整句 key 不会改变 `translated`。
+
 **为什么必须在注入之前测**：注入会把源码里的英文 key 换成中文，之后再数「字典能命中多少 key」就不成立了（实测注入后 `translated` 反而涨到 1245、`total` 掉到 1685）。这一点与「注入后再校验」的直觉相反，`localize.py` 里对应位置有注释说明。
 
-`tools_cn/coverage-baseline.json` 是**锚，不是锁**：上游删词导致 `translated` 变小是正常的。人工确认后主动更新这个文件（新 `upstream_sha`、新数字、`note` 写清原因），并在 commit message 里说明。`ci-check.yml` 第 13 步只离线校验这个文件的形状（40 位十六进制 SHA、ISO-8601 时间、正整数、`translated <= total`），不拉上游。
+`tools_cn/coverage-baseline.json` 是**锚，不是锁**：上游删词导致 `translated` 变小是正常的。人工确认后主动更新这个文件（新 `upstream_sha`、新数字、`note` 写清原因），并在 commit message 里说明。`ci-check.yml` 第 14 步只离线校验这个文件的形状（40 位十六进制 SHA、ISO-8601 时间、正整数、`translated <= total`），不拉上游。
 
 **为什么没有 push 触发构建**：改文档、改字典不该触发一次 30 分钟的编译。定时任务会先比对上游 commit，如果 `OptiScaler.dll` 对应的 `upstream-sha` 已经发过 Release 就直接跳过（`skip` 输出 + Step Summary 说明）。
 
@@ -226,19 +234,20 @@ python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage \
   release-notes-signed.md  Release 说明模板（签名版）
 tools_cn/
   build_font.py            子集化字体 -> stb 压缩 -> 生成 CJK_Compressed.h
-  localize.py              替换 C++ 里的 UI 字面量 + 插入字体合并代码（另有 --verify / --coverage）
+  localize.py              替换 C++ 里的 UI 字面量 + 插入字体合并代码（另有 --verify / --coverage / --drift-report）
   localize_ini.py          只翻译 OptiScaler.ini 的注释行
   render_notes.py          用环境变量填充 Release 说明模板
   verify_binary.py         产物级校验：在编译出的 DLL 里找 UTF-8 中文字节
   verify_signature.py      产物级校验：解析 PE 安全目录，确认证书表与签名者
-  dict_v10.json            C++ 字面量字典（1450 条）
+  dict_v10.json            C++ 字面量字典（1604 条，可含整句 key）
   dict_ini.json            ini 注释字典
   coverage-baseline.json   覆盖率基线（上游 SHA + translated/total），漂移报警的锚
   sample_OptiScaler.ini    ci-check 用的小样本
-  msyh_cjk.ttf             已提交的字体子集（551 KB，920 码位），CI 的第一级字体源
+  msyh_cjk.ttf             已提交的字体子集（592 KB，984 码位），CI 的第一级字体源
   selftests/
     menu_common_fixture.cpp  锚点漂移回归用的最小夹具
-    run_drift_selftest.py    8 例漂移回归（完好/漂移/半注入/重缩进）
+    run_drift_selftest.py    11 例漂移回归（完好/漂移/半注入/重缩进/死代码锚点）
+    run_units_selftest.py    整句 key 替换、覆盖率口径与漂移报告自测
 ```
 
 Release 说明是模板 + 环境变量填出来的（`render_notes.py`）：模板里的 `{{UPSTREAM_SHA}}`、`{{COVERAGE}}` 等占位符必须全部被替换，残留一个就构建失败。跳过判定读的就是渲染结果里的 `upstream-sha:` 那一行（通过 `gh api .../releases` 取回来，因为 `gh` 的 release 列表子命令不返回 body）。
@@ -276,8 +285,8 @@ Release 说明是模板 + 环境变量填出来的（`render_notes.py`）：模�
 
 内嵌进 `OptiScaler.dll` 的中文字体子集来自 **Microsoft YaHei（微软雅黑）**，仅作为本汉化补丁的一部分随附分发，用于显示中文菜单。
 
-- **仓库里只保存 920 码位的子集**（`tools_cn/msyh_cjk.ttf`，≈551 KB），**不保存原始的 `C:\Windows\Fonts\msyh.ttc`**（那个有 29905 码位、体积大，且其内嵌许可不随文件转移）。
-- 编译期再把这份子集二次子集化并 stb 压缩后塞进 `CJK_Compressed.h`（约 477 KB），因此 Release 分发的是**补丁产物**，不是可用字体。
+- **仓库里只保存 984 码位的子集**（`tools_cn/msyh_cjk.ttf`，≈592 KB），**不保存原始的 `C:\Windows\Fonts\msyh.ttc`**（那个有 29905 码位、体积大，且其内嵌许可不随文件转移）。
+- 编译期再把这份子集二次子集化并 stb 压缩后塞进 `CJK_Compressed.h`（约 513 KB），因此 Release 分发的是**补丁产物**，不是可用字体。
 - 子集内保留的 name 表信息仍指向微软雅黑（雅黑 `OS/2 fsType = 0x0008`，允许可编辑嵌入）。**若你所在地区对随附分发有额外限制，请自行替换字体后重新构建**：把开源字体（推荐**思源黑体 / Noto Sans CJK**，SIL OFL）作为 `--source` 重新生成子集即可：
 
   ```powershell
@@ -289,9 +298,9 @@ Release 说明是模板 + 环境变量填出来的（`render_notes.py`）：模�
 ## 已知限制
 
 - **只覆盖主菜单**：`OptiScaler/menu/*.cpp` 里的 UI 字面量。overlay 提示、后端日志等文案未翻译。
-- **当前实测覆盖率 67.6%**（`translated=1221` / `total=1806`，上游 master `03b37db`）。除下面说的 `std::format` 动态拼接外，上游新增的字面量要等字典跟上，未跟上的条目显示英文。`tools_cn/coverage-baseline.json` 记着上次核对时的数字，覆盖率下降超过 20 条会让构建失败，20 条以内只发警告。
-- **`std::format` 动态拼接的串译不了**：像 `std::format("{} Doesn't support more than {}x", ...)` 这种运行时才成形的串无法整串匹配，字典里对应条目在源码中命中不到。
-- **`OptiScaler.ini` 只译注释**：配置项（`key`）、`[Section]`、取值一律不动，注释的译文由 `tools_cn/dict_ini.json` 提供。INI 注释侧覆盖上游全部 909 条注释（696 个唯一 key），`--report` 会显示 `not in dictionary` 为 0；上游新增注释而字典未跟进时，原文保留英文，`--report` 可以看到未命中数。**注意口径**：909 条是「INI 注释行」，与上面 UI 字符串侧的 67.6%（1221/1806）是两套不同的统计对象，不可相加、也不可互相换算。
+- **当前实测覆盖率 71.6%**（`translated=1393` / `total=1946`，上游 master `c8603e5`）。除下面说的运行时拼接外，上游新增的字面量要等字典跟上，未跟上的条目显示英文。`tools_cn/coverage-baseline.json` 记着上次核对时的数字，覆盖率下降超过 20 条会让构建失败，20 条以内只发警告。
+- **运行时填进去的部分译不了**：格式串本身是字面量，可以翻译（比如 `std::format("{} Doesn't support more than {}x", name, ...)`），但 `{}` / `%s` 处运行时填入的内容（FG 后端名、自定义 DLSSG 名等）仍是英文；用 `+` 拼起来的串（比如 overlay 里的 `api + " | "`）只能逐段翻译，没法整句翻译。
+- **`OptiScaler.ini` 只译注释**：配置项（`key`）、`[Section]`、取值一律不动，注释的译文由 `tools_cn/dict_ini.json` 提供。INI 注释侧覆盖上游全部 909 条注释（696 个唯一 key），`--report` 会显示 `not in dictionary` 为 0；上游新增注释而字典未跟进时，原文保留英文，`--report` 可以看到未命中数。**注意口径**：909 条是「INI 注释行」，与上面 UI 字符串侧的 71.6%（1393/1946）是两套不同的统计对象，不可相加、也不可互相换算。
 - **FPS overlay 缺字**：如果游戏或用户自定义了 overlay 字体，中文字符不在那个字体里，会显示成方块。内置字体子集只保证本补丁自己创建的字体 atlas 里有字。
 - **只支持 Windows x64**：构建产物是 `Release|x64`。
 - **产物是覆盖补丁**：不能单独使用，必须先有上游官方包。

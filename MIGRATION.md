@@ -38,7 +38,7 @@
 这是最影响用户的 bug。旧的构建流程里：
 
 - `build_font.py` 读的是旧的 `dict.json`（832 键 → 796 个字符）
-- `localize.py` 用的是 `dict_v10.json`（1450 键 → 888 个字符）
+- `localize.py` 用的是 `dict_v10.json`（1604 键 → 952 个字符）
 
 两个字典差了 49 个字符：
 
@@ -116,7 +116,7 @@ git remote add origin https://github.com/LINKKDON/OptiScaler-zhcn.git
 git push -u origin main
 ```
 
-确认 `git status` 里**有** `tools_cn/msyh_cjk.ttf`（551 KB，**必须提交**——它是 `build_font.py` 三级 fallback 的第一级，CI runner 不保证带东亚字体），且**没有** `OptiScaler/`、`CJK_Compressed.h`、`src/`、`x64/`、`*.7z`。
+确认 `git status` 里**有** `tools_cn/msyh_cjk.ttf`（592 KB，**必须提交**——它是 `build_font.py` 三级 fallback 的第一级，CI runner 不保证带东亚字体），且**没有** `OptiScaler/`、`CJK_Compressed.h`、`src/`、`x64/`、`*.7z`。
 
 ### 2. 归档旧 fork
 

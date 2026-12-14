@@ -27,7 +27,7 @@ dist/
 *.zip
 
 # Font sources: never commit the original Microsoft YaHei .ttc (large, and its
-# licence does not travel with the file). The ~551 KB 920-codepoint *subset*
+# licence does not travel with the file). The ~592 KB 984-codepoint *subset*
 # tools_cn/msyh_cjk.ttf IS committed on purpose: it is the first fallback level
 # in tools_cn/build_font.py, because windows-latest is not guaranteed to ship an
 # East Asian font pack. Do not add a rule that ignores it. See README.
