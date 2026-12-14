@@ -29,6 +29,8 @@ on:
 
 permissions:
   contents: write
+  # A failed master build opens (or refreshes) its tracking issue.
+  issues: write
 
 concurrency:
   group: build-zhcn
@@ -274,7 +276,7 @@ jobs:
             $gate = @('--max-drop', '1000000')
             Write-Host "upstream_ref $($env:UPSTREAM_REF): coverage is reported, not gated (the baseline tracks master)"
           }
-          python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json --drift-report dist/drift-report.md @gate
+          python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json --drift-report dist/drift-report.md --todo-json dist/todo.json @gate
           $code = $LASTEXITCODE
 
           # The summary is written whatever the verdict is, so a failed run still
@@ -336,6 +338,7 @@ jobs:
           python self/tools_cn/localize.py
           --repo src
           --tools self/tools_cn
+          --manifest dist/injected-strings.json
 
       - name: Localize the OptiScaler.ini comments
         if: steps.check.outputs.skip != 'true'
@@ -398,13 +401,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Artifact-level check: the old fork never inspected the binary, so a
-          # build that compiled without the Chinese strings still shipped. These
-          # two values come from dict_v10.json and are menu-visible strings, so
-          # their UTF-8 bytes must appear in the DLL. A miss means either the
-          # injection was skipped or cl.exe read the source with the ANSI code
-          # page (CL=/utf-8 not in effect).
+          # build that compiled without the Chinese strings still shipped. The
+          # probe list is the manifest the injection step wrote - every Chinese
+          # string this build put into the sources - not a few fixed sentences
+          # that upstream may delete. At least 90% of them (those of 9+ UTF-8
+          # bytes) must be in the DLL; the 2026-12-14 release scored 1168/1170.
+          # A low score means the injection was skipped or cl.exe read the
+          # source with the ANSI code page (CL=/utf-8 not in effect).
           python self/tools_cn/verify_binary.py --dll src/x64/Release/a/OptiScaler.dll `
-            --expect-utf8 "重投影设置" --expect-utf8 "正在打开 ImGui"
+            --expect-from dist/injected-strings.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Derive the version and the asset names
@@ -889,3 +894,73 @@ jobs:
             --prerelease
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "published $env:TAG"
+
+      # ------------------------------------------------------------------
+      # Failure tracking
+      #
+      # A red run is easy to miss; an issue notifies. One issue per workflow
+      # (label build-failure, title naming the workflow) is opened or
+      # refreshed by every failed master build and closed by the next one that
+      # publishes. A new upstream commit failing adds a comment; the same
+      # commit failing again only refreshes the body. Builds of an older tag
+      # (upstream_ref) never touch it: they are report-only and say nothing
+      # about master.
+      # ------------------------------------------------------------------
+      - name: Upload the diagnostics of a failed build
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            dist/coverage.json
+            dist/drift-report.md
+            dist/todo.json
+            dist/injected-strings.json
+
+      - name: Open or refresh the failure issue
+        if: failure() && env.UPSTREAM_REF == 'master'
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $sha = if ($env:UPSTREAM_SHA) { $env:UPSTREAM_SHA } else { 'unknown' }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $lines = @(
+            ('`{0}` 构建失败。这个 Issue 由工作流自动维护：之后再失败会更新正文，构建成功并发布后自动关闭。' -f $env:GITHUB_WORKFLOW),
+            '',
+            ('- 运行：{0}' -f $run),
+            ('- 上游 commit：`{0}`' -f $sha),
+            '- 哪一步失败、完整日志：见运行页面。覆盖率、漂移报告和待翻译草稿 `todo.json` 在这次运行的 artifact `diagnostics-*` 里（失败前已经生成的才有）。',
+            ''
+          )
+          if (Test-Path dist/coverage.json) {
+            $c = Get-Content -Raw dist/coverage.json | ConvertFrom-Json
+            $lines += ('覆盖率：translated={0} total={1} baseline={2} delta={3}' -f $c.translated, $c.total, $c.baseline, $c.delta)
+            $lines += ''
+          }
+          (($lines -join "`n") + "`n") | Set-Content -Path dist/failure-issue.md -Encoding utf8 -NoNewline
+          if (Test-Path dist/drift-report.md) {
+            Get-Content -Raw -Encoding utf8 dist/drift-report.md | Add-Content -Path dist/failure-issue.md -Encoding utf8
+          }
+          $marker = $sha.Substring(0, [Math]::Min(12, $sha.Length))
+          python self/tools_cn/report_issue.py open --label build-failure --title ('构建失败：{0}' -f $env:GITHUB_WORKFLOW) `
+            --body-file dist/failure-issue.md --marker $marker `
+            --comment ('又失败了一次，这次上游是 `{0}`：{1}' -f $sha, $run) `
+            --description 'A master build failed; closed by the next successful build'
+          exit $LASTEXITCODE
+
+      - name: Close the failure issue
+        if: success() && steps.check.outputs.skip != 'true' && env.UPSTREAM_REF == 'master'
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          python self/tools_cn/report_issue.py close --label build-failure --title ('构建失败：{0}' -f $env:GITHUB_WORKFLOW) `
+            --comment ('构建已恢复并发布：{0}' -f $run)
+          # A published release must not turn red over the bookkeeping.
+          if ($LASTEXITCODE -ne 0) { Write-Host '::warning::could not close the failure issue' }
+          exit 0

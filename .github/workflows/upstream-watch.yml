@@ -1,0 +1,192 @@
+name: Upstream watch
+
+# Daily early warning, separate from the builds. It reads only what the
+# localization touches: a blobless, sparse, depth-1 clone of upstream with
+# OptiScaler/menu and the top-level files (OptiScaler.sln, OptiScaler.ini), no
+# submodules, on ubuntu. That takes seconds instead of the 1.49 GB checkout and
+# the compile, so it can run every day (standard runners are free for public
+# repositories). It runs the checks a build would hit first and keeps one issue
+# in sync with the result: opened or refreshed while something is wrong, closed
+# once everything passes again. It never builds or publishes anything.
+#
+# The job stays green when it found a problem and filed it: the issue is the
+# signal. It only turns red when the issue itself could not be updated.
+
+on:
+  schedule:
+    # One hour before Build Chinese (Auto), so a problem is on file before the
+    # nightly build runs into it.
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPOSITORY: optiscaler/OptiScaler
+  ISSUE_LABEL: upstream-drift
+  ISSUE_TITLE: 上游变化需要跟进汉化（每日检测）
+
+jobs:
+  watch:
+    name: Check upstream against the localization
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout this repository (tooling)
+        uses: actions/checkout@v4
+        with:
+          path: self
+          fetch-depth: 1
+
+      - name: Sparse checkout of the upstream menu sources
+        id: upstream
+        run: |
+          set -eu
+          # Cone mode keeps the files at the top level and directly under
+          # OptiScaler/ as well, which is where OptiScaler.sln and
+          # OptiScaler.ini live.
+          git clone --depth 1 --filter=blob:none --sparse --no-tags \
+            "https://github.com/${UPSTREAM_REPOSITORY}.git" src
+          git -C src sparse-checkout set OptiScaler/menu
+          sha="$(git -C src rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "upstream $sha"
+          du -sh src
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install font tooling
+        run: python3 -m pip install --disable-pip-version-check fonttools
+
+      - name: Run the checks
+        id: checks
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          set -u
+          mkdir -p dist
+          problems=""
+          rows=""
+          # Every check runs even when an earlier one failed, so one issue lists
+          # everything that is wrong with this upstream commit.
+          check() {
+            local name="$1" what="$2" rc=0
+            shift 2
+            "$@" > "dist/$name.log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              rows+="| \`$name\` | 通过 | $what |"$'\n'
+            else
+              rows+="| \`$name\` | **失败（exit $rc）** | $what |"$'\n'
+              problems+="$name,"
+            fi
+          }
+          check layout "上游目录结构：OptiScaler.sln、OptiScaler.ini、OptiScaler/menu 都在" \
+            test -f src/OptiScaler.sln -a -f src/OptiScaler.ini -a -d src/OptiScaler/menu
+          check coverage "覆盖率护栏（和构建用同一个基线、同一个阈值）" \
+            python3 self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage \
+              --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json \
+              --drift-report dist/drift-report.md --todo-json dist/todo.json
+          check inject "注入演练：字典替换、两个字体锚点、注入后自检（--dry-run，不改文件）" \
+            python3 self/tools_cn/localize.py --repo src --tools self/tools_cn --dry-run
+          check font "字体子集覆盖字典和菜单源码里的全部字符" \
+            python3 self/tools_cn/build_font.py --check --repo src --dict self/tools_cn/dict_v10.json
+          check ini "OptiScaler.ini 注释翻译与 --check" \
+            bash -c 'python3 self/tools_cn/localize_ini.py --ini src/OptiScaler.ini --dict self/tools_cn/dict_ini.json --out dist/OptiScaler.ini --report && python3 self/tools_cn/localize_ini.py --ini src/OptiScaler.ini --dict self/tools_cn/dict_ini.json --out dist/OptiScaler.ini --check'
+
+          # Losing translations within the builds' 20-key budget is only a
+          # warning there, but it is exactly what this watch exists for.
+          translated=""
+          if [ -f dist/coverage.json ]; then
+            delta="$(python3 -c 'import json; print(json.load(open("dist/coverage.json"))["delta"])')"
+            translated="$(python3 -c 'import json; print(json.load(open("dist/coverage.json"))["translated"])')"
+            if [ "$delta" -lt 0 ] && [[ "$problems" != *coverage,* ]]; then
+              rows+="| \`coverage-drop\` | **注意** | translated 比基线少 $(( -delta )) 条，还在构建的 20 条预算内 |"$'\n'
+              problems+="coverage-drop,"
+            fi
+          fi
+
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            echo "每日检测发现上游 \`$UPSTREAM_REPOSITORY\` 的最新提交和汉化对不上了，需要跟进。这个 Issue 由 \`upstream-watch.yml\` 自动维护：问题还在就更新正文，全部恢复后自动关闭。"
+            echo
+            echo "- 上游 commit：\`$UPSTREAM_SHA\`"
+            echo "- 检测运行：$run_url"
+            echo "- 待翻译草稿：这次运行的 artifact \`upstream-watch\` 里的 \`todo.json\`（key 已经填好，值留空；翻译后追加到 \`tools_cn/dict_v10.json\`，没填的条目删掉）"
+            echo
+            echo "| 检查 | 结果 | 内容 |"
+            echo "| --- | --- | --- |"
+            printf '%s' "$rows"
+            echo
+            grep -h '^coverage:' dist/coverage.log || true
+            echo
+            for name in ${problems//,/ }; do
+              [ -f "dist/$name.log" ] || continue
+              echo "<details><summary>$name 日志（最后 40 行）</summary>"
+              echo
+              echo '```text'
+              tail -n 40 "dist/$name.log"
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+            done
+            if [ -f dist/drift-report.md ]; then cat dist/drift-report.md; fi
+          } > dist/issue.md
+          cat dist/issue.md >> "$GITHUB_STEP_SUMMARY"
+          echo "problems=${problems%,}" >> "$GITHUB_OUTPUT"
+          echo "marker=${problems%,}@${translated:-na}" >> "$GITHUB_OUTPUT"
+          echo "checks: ${problems:-all passed}"
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-watch
+          if-no-files-found: ignore
+          retention-days: 14
+          path: dist/
+
+      - name: Keep the tracking issue in sync
+        if: always()
+        env:
+          CHECKS: ${{ steps.checks.outcome }}
+          PROBLEMS: ${{ steps.checks.outputs.problems }}
+          MARKER: ${{ steps.checks.outputs.marker }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          set -u
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          mkdir -p dist
+          if [ "$CHECKS" != "success" ]; then
+            # The watch itself broke: upstream unreachable or renamed, or a
+            # tool crashed before the checks could report.
+            {
+              echo "每日检测本身没有跑完：可能是上游仓库无法访问或改名，也可能是检测脚本出错。"
+              echo
+              echo "- 检测运行：$run_url"
+            } > dist/issue.md
+            PROBLEMS="watch-broken"
+            MARKER="watch-broken"
+          fi
+          if [ -n "$PROBLEMS" ]; then
+            python3 self/tools_cn/report_issue.py open --label "$ISSUE_LABEL" --title "$ISSUE_TITLE" \
+              --body-file dist/issue.md --marker "$MARKER" \
+              --comment "情况有变化（\`$MARKER\`），正文已更新：$run_url" \
+              --color fbca04 --description "Upstream changed; the localization needs a follow-up"
+          else
+            python3 self/tools_cn/report_issue.py close --label "$ISSUE_LABEL" --title "$ISSUE_TITLE" \
+              --comment "每日检测已全部通过（上游 \`$UPSTREAM_SHA\`）：$run_url"
+          fi
