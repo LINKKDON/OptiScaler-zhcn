@@ -28,11 +28,29 @@ Limitations, stated on purpose
   name a string the menu actually displays. ``--expect-utf8`` values are
   therefore taken from dict_v10.json values, not invented.
 
+Manifest mode (what the builds use)
+-----------------------------------
+``--expect-from`` reads the JSON that ``localize.py --manifest`` wrote during
+the injection: every Chinese string that build actually put into the sources.
+The check is a ratio, not a fixed list, so it keeps working when upstream
+deletes or rewrites the menu a hard-coded sentence came from. Measured on the
+2026-12-14 release (upstream c8603e54): of 1265 injected strings, 1170 are at
+least MIN_PROBE_BYTES long and are probed, and 1168 of those are in the DLL
+(99.8%); the two misses are std::format strings of a function the linker
+dropped. A mojibake or skipped injection finds close to none, so the default
+threshold of 90% separates the two cleanly. Only strings of at least
+MIN_PROBE_BYTES UTF-8 bytes are probed: a 3-byte sequence (one CJK
+character) turns up by chance in 30 MB of compressed font data, which would
+let a broken build score hits.
+
 Usage:
+    python tools_cn/verify_binary.py --dll x64/Release/a/OptiScaler.dll \
+        --expect-from dist/injected-strings.json
     python tools_cn/verify_binary.py --dll x64/Release/a/OptiScaler.dll \
         --expect-utf8 重投影设置 --expect-utf8 正在打开 ImGui
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -44,6 +62,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# Three CJK characters. Shorter needles match random bytes too often.
+MIN_PROBE_BYTES = 9
 
 
 def find_all(haystack: bytes, needle: bytes) -> list:
@@ -72,13 +93,29 @@ def main() -> int:
     ap.add_argument("--expect-utf16", action="append", default=[], metavar="TEXT",
                     help="a string that must appear UTF-16LE encoded in the binary "
                          "(repeatable; for wide-character literals)")
+    ap.add_argument("--expect-from", type=Path, metavar="MANIFEST",
+                    help="JSON written by localize.py --manifest; at least "
+                         "--min-ratio of its strings (those of at least "
+                         f"{MIN_PROBE_BYTES} UTF-8 bytes) must be in the binary")
+    ap.add_argument("--min-ratio", type=float, default=0.9,
+                    help="with --expect-from: share of probe strings that must be "
+                         "present (default: 0.9)")
+    ap.add_argument("--min-values", type=int, default=20,
+                    help="with --expect-from: fewer probe strings than this means "
+                         "the injection translated almost nothing (default: 20)")
     ap.add_argument("--show-bytes", action="store_true",
                     help="also print the expected byte sequence in hex")
     args = ap.parse_args()
 
-    if not args.expect_utf8 and not args.expect_utf16:
-        print("ERROR: at least one --expect-utf8 or --expect-utf16 is required; "
-              "an empty invocation would pass unconditionally", file=sys.stderr)
+    if not args.expect_utf8 and not args.expect_utf16 and args.expect_from is None:
+        print("ERROR: at least one --expect-utf8, --expect-utf16 or --expect-from is "
+              "required; an empty invocation would pass unconditionally", file=sys.stderr)
+        return 2
+    if not 0.0 < args.min_ratio <= 1.0:
+        print(f"ERROR: --min-ratio must be in (0, 1], got {args.min_ratio}", file=sys.stderr)
+        return 2
+    if args.min_values < 1:
+        print(f"ERROR: --min-values must be at least 1, got {args.min_values}", file=sys.stderr)
         return 2
     if not args.dll.is_file():
         print(f"ERROR: dll not found: {args.dll}", file=sys.stderr)
@@ -116,6 +153,40 @@ def main() -> int:
             print(f"  FAIL utf-16 {text!r} not found in the binary", file=sys.stderr)
             print(f"         expected bytes: {needle.hex(' ')}", file=sys.stderr)
 
+    if args.expect_from is not None:
+        try:
+            data = json.loads(args.expect_from.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: could not read the manifest {args.expect_from}: {exc}",
+                  file=sys.stderr)
+            return 2
+        values = data.get("values") if isinstance(data, dict) else data
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            print(f"ERROR: {args.expect_from} is not a localize.py --manifest file",
+                  file=sys.stderr)
+            return 2
+        probes = sorted({v for v in values if len(v.encode("utf-8")) >= MIN_PROBE_BYTES})
+        if len(probes) < args.min_values:
+            failures += 1
+            print(f"  FAIL manifest: only {len(probes)} probe string(s) of at least "
+                  f"{MIN_PROBE_BYTES} UTF-8 bytes (need {args.min_values}); the "
+                  f"injection translated almost nothing", file=sys.stderr)
+        else:
+            missing = [v for v in probes if v.encode("utf-8") not in blob]
+            found = len(probes) - len(missing)
+            ratio = found / len(probes)
+            ok = ratio >= args.min_ratio
+            stream = sys.stdout if ok else sys.stderr
+            print(f"  {'OK  ' if ok else 'FAIL'} manifest {args.expect_from.name}: "
+                  f"{found}/{len(probes)} injected strings present ({ratio:.1%}, "
+                  f"need {args.min_ratio:.0%})", file=stream)
+            for v in missing[:10]:
+                print(f"         missing: {v!r}", file=stream)
+            if len(missing) > 10:
+                print(f"         ... and {len(missing) - 10} more", file=stream)
+            if not ok:
+                failures += 1
+
     if failures:
         print(f"binary verification FAILED ({failures} missing string(s))", file=sys.stderr)
         print("  A missing UTF-8 string means the localization ran but the source "
@@ -123,8 +194,8 @@ def main() -> int:
               "skipped.", file=sys.stderr)
         return 1
 
-    total = len(args.expect_utf8) + len(args.expect_utf16)
-    print(f"binary verification OK ({total} string(s) present)")
+    total = len(args.expect_utf8) + len(args.expect_utf16) + (args.expect_from is not None)
+    print(f"binary verification OK ({total} check(s) passed)")
     return 0
 
 

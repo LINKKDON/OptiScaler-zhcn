@@ -18,6 +18,7 @@ Usage:
     python tools_cn/localize.py --repo src --tools tools_cn
     python tools_cn/localize.py --check-dict --tools tools_cn
     python tools_cn/localize.py --repo src --tools tools_cn --dry-run
+    python tools_cn/localize.py --repo src --tools tools_cn --manifest dist/injected-strings.json
 
 The string-substitution core (decode_c / encode_c / process_line /
 FONT_MERGE_BLOCK / apply_font) is kept byte-for-byte identical to the version
@@ -266,6 +267,28 @@ def apply_dict(path: Path) -> int:
     path.write_text(new_text, encoding="utf-8-sig" if had_bom else "utf-8",
                     newline="\r\n" if crlf else "\n")
     return cnt
+
+
+def injected_values(text: str, values) -> set:
+    """Distinct non-ASCII translations present as literals in localized source.
+
+    ``values`` is the set of dictionary values. verify_binary.py --expect-from
+    looks for these strings in the compiled DLL, so the artifact check follows
+    whatever the dictionary translated in this build instead of a few
+    hard-coded sentences that upstream may delete. Matching against the values
+    (not "what changed") keeps the list the same on a second, idempotent run.
+    """
+    return {v for run in scan_runs(text) for _, _, v in run
+            if v in values and any(ord(c) > 127 for c in v)}
+
+
+def write_manifest(path: Path, values) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"count": len(values), "values": sorted(values)}
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n",
+                    encoding="utf-8", newline="\n")
+    print(f"manifest: {len(values)} injected string(s) -> {path}")
 
 
 FONT_MERGE_BLOCK = """
@@ -1098,7 +1121,8 @@ def _j(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def write_drift_report(menu: Path, dict_path: Path, out_path: Path) -> dict:
+def write_drift_report(menu: Path, dict_path: Path, out_path: Path,
+                       todo_path=None) -> dict:
     """Write a markdown drift report for one pristine menu directory. Read-only.
 
     Lists (1) dictionary keys this upstream no longer contains that have a close
@@ -1183,6 +1207,15 @@ def write_drift_report(menu: Path, dict_path: Path, out_path: Path) -> dict:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out), encoding="utf-8", newline="\n")
+    if todo_path is not None:
+        # A worklist, not a dictionary: every value is "", so --check-dict and
+        # load_dict() refuse it if it is merged unfilled.
+        todo = {key: "" for _, key, _, _ in untranslated}
+        todo_path = Path(todo_path)
+        todo_path.parent.mkdir(parents=True, exist_ok=True)
+        todo_path.write_text(json.dumps(todo, ensure_ascii=False, indent=2) + "\n",
+                             encoding="utf-8", newline="\n")
+        print(f"todo: {len(todo)} untranslated unit(s) -> {todo_path}")
     summary = {"units": len(units) - n_log, "log_units": n_log,
                "untranslated": len(untranslated), "dead_keys": len(dead),
                "likely_reworded": len(reworded)}
@@ -1228,7 +1261,17 @@ def main() -> int:
                     help="write a markdown report of dead dictionary keys (with the "
                          "closest new upstream text) and untranslated literals; "
                          "read-only, can be combined with --coverage")
+    ap.add_argument("--todo-json", type=Path,
+                    help="with --drift-report: also write every untranslated unit as "
+                         "a JSON object (key -> \"\"), a draft to translate and "
+                         "append to dict_v10.json")
+    ap.add_argument("--manifest", type=Path,
+                    help="when injecting: write the distinct Chinese strings now in "
+                         "the sources as JSON; verify_binary.py --expect-from checks "
+                         "the compiled DLL against it")
     args = ap.parse_args()
+    if args.todo_json is not None and args.drift_report is None:
+        ap.error("--todo-json needs --drift-report")
 
     tools = args.tools.resolve()
     DICT_PATH = tools / "dict_v10.json"
@@ -1259,7 +1302,7 @@ def main() -> int:
         if args.drift_report:
             # Advisory only: a broken report must never change the verdict.
             try:
-                write_drift_report(MENU, DICT_PATH, args.drift_report)
+                write_drift_report(MENU, DICT_PATH, args.drift_report, args.todo_json)
             except Exception as exc:  # noqa: BLE001
                 print(f"::warning::could not write the drift report: {exc}")
         return rc
@@ -1287,9 +1330,13 @@ def main() -> int:
 
     try:
         total = 0
+        injected = set()
+        values = set(DICT.values())
         for f in sorted(MENU.glob("*.cpp")):
             n = apply_dict(f)
             total += n
+            if args.manifest is not None:
+                injected |= injected_values(f.read_text(encoding="utf-8-sig"), values)
             print(f"{f.name}: {n} keys translated")
         print(f"Total keys translated: {total}")
 
@@ -1312,6 +1359,8 @@ def main() -> int:
             _error("the checkout does not carry the localization that was just "
                    "applied; refusing to report success")
             return 1
+        if args.manifest is not None:
+            write_manifest(args.manifest, injected)
     finally:
         if tmp_root is not None:
             shutil.rmtree(tmp_root, ignore_errors=True)

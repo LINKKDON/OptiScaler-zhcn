@@ -43,6 +43,49 @@ jobs:
       - name: Whole-sentence key and drift report self test
         run: python3 tools_cn/selftests/run_units_selftest.py
 
+      - name: Issue reporter self test
+        run: python3 tools_cn/selftests/run_issue_selftest.py
+
+      - name: verify_binary.py manifest mode self test
+        # The builds no longer name fixed sentences: they hand over the list of
+        # strings the injection wrote (localize.py --manifest) and require 90%
+        # of them in the DLL. Pin that: a complete build passes, an ANSI build
+        # and a build that lost half of the strings fail, and a near-empty
+        # manifest fails instead of passing vacuously.
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          python3 - "$tmp" <<'PY'
+          import json
+          import pathlib
+          import sys
+          root = pathlib.Path(sys.argv[1])
+          values = [f'第{i}条菜单文字测试' for i in range(40)]
+          def manifest(name, vals):
+              root.joinpath(name).write_text(
+                  json.dumps({'count': len(vals), 'values': vals}, ensure_ascii=False),
+                  encoding='utf-8')
+          manifest('m.json', values)
+          manifest('few.json', values[:2])
+          def dll(name, chunks):
+              root.joinpath(name).write_bytes(b'MZ' + b'\x00' * 64 + b'\x00'.join(chunks))
+          dll('good.dll', [v.encode('utf-8') for v in values])
+          dll('gbk.dll', [v.encode('gbk') for v in values])
+          dll('half.dll', [v.encode('utf-8') for v in values[:20]])
+          PY
+          python3 tools_cn/verify_binary.py --dll "$tmp/good.dll" --expect-from "$tmp/m.json"
+          for bad in gbk half; do
+            if python3 tools_cn/verify_binary.py --dll "$tmp/$bad.dll" --expect-from "$tmp/m.json"; then
+              echo "ERROR: verify_binary.py accepted $bad.dll" >&2
+              exit 1
+            fi
+          done
+          if python3 tools_cn/verify_binary.py --dll "$tmp/good.dll" --expect-from "$tmp/few.json"; then
+            echo "ERROR: verify_binary.py accepted a near-empty manifest" >&2
+            exit 1
+          fi
+          echo "verify_binary.py manifest mode self test OK"
+
       - name: verify_binary.py self test
         # The real artifact check can only run on the Windows build, so its
         # logic is pinned here against synthetic files: a hit must pass, a miss
@@ -115,7 +158,7 @@ jobs:
           fi
           # The other tools must at least survive --help under the legacy page.
           for tool in localize.py localize_ini.py build_font.py render_notes.py \
-                      verify_binary.py verify_signature.py; do
+                      verify_binary.py verify_signature.py report_issue.py; do
             python3 "tools_cn/$tool" --help > /dev/null
           done
           echo "legacy code page stdout guard OK"

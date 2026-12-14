@@ -95,7 +95,8 @@ with tempfile.TemporaryDirectory() as tmp:
           f"whole-sentence keys count as the fragments they cover (got {data['translated']})")
 
     report = Path(tmp) / "drift.md"
-    L.write_drift_report(menu, dict_path, report)
+    todo_path = Path(tmp) / "todo.json"
+    L.write_drift_report(menu, dict_path, report, todo_path)
     text = report.read_text(encoding="utf-8")
     check('"Old wording here"' in text and '"Old wording there"' in text,
           "reworded key is paired with the new upstream text")
@@ -106,6 +107,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("Multi line log message" not in text, "multi-line LOG_* calls are skipped")
     check("SegoeUI.ttf" not in text, "file names are not listed as untranslated")
     check('"Solo"' not in text and "Tail" not in text, "translated literals are not listed")
+    todo = json.loads(todo_path.read_text(encoding="utf-8"))
+    check("Brand new text nobody translated" in todo and "Old wording there" in todo,
+          "todo.json lists the untranslated units as keys")
+    check(all(v == "" for v in todo.values()), "todo.json leaves every value empty")
+    check("Solo" not in todo and "not shown" not in "".join(todo),
+          "todo.json skips translated and LOG_* literals")
 
     L.apply_dict(cpp)
     final = cpp.read_text(encoding="utf-8")
@@ -114,6 +121,19 @@ with tempfile.TemporaryDirectory() as tmp:
     check("不该出现" not in final, "literals split by a macro are never joined")
     check(final.count("\n") == SOURCE.count("\n"), "apply_dict keeps the line count")
     check(L.apply_dict(cpp) == 0, "second apply_dict reports 0 keys translated")
+    shown = L.injected_values(cpp.read_text(encoding="utf-8"), set(TABLE.values()))
+    check({"单独", "甲", "乙", TABLE["Line one,\nline two.\nTail"]} <= shown,
+          "manifest lists the translations that are in the source")
+    check("残片" not in shown and "不该出现" not in shown,
+          "manifest skips translations that were never injected")
+
+# Overlapping whole-sentence keys: injection and coverage must pick the same
+# stretch, so neither can count a literal twice.
+L.DICT = {"ab": "甲乙", "bc": "乙丙"}
+out3, n3 = L.apply_units('T("a" "b" "c");\n')
+check(n3 == 1 and '"甲乙" "" "c"' in out3, f"overlapping keys: the first stretch wins ({out3.strip()})")
+check(L._stretch_hits(["a", "b", "c"], L.DICT) == [(0, 2)],
+      "coverage walks overlapping keys the same way as the injection")
 
 if failures:
     print(f"units selftest FAILED ({len(failures)} check(s))")
