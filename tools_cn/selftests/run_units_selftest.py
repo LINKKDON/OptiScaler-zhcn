@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Self test for whole-sentence keys and the drift report in localize.py.
+
+Covers what run_drift_selftest.py does not: apply_units() (runs of adjacent
+literals translated as one unit) and its precedence over fragment keys, the
+measure_coverage() accounting for whole-sentence keys, and
+write_drift_report(). Offline and fast, like the other self tests.
+
+Usage:
+    python tools_cn/selftests/run_units_selftest.py
+"""
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import localize as L  # noqa: E402
+
+SOURCE = r'''#include "menu_common.h"
+
+void Menu()
+{
+    ShowTooltip("Line one,\n"
+                "line two.\n" // a comment between the pieces
+                "Tail");
+    ImGui::Text("Line one,\n" /* inline */ "line two.\n");
+    ImGui::Text("Solo");
+    ImGui::Text("x" FMT "y");
+    LOG_INFO("Line one,\n" "not shown");
+    Combo("A", "B");
+    ImGui::Text("Old wording there");
+    ImGui::Text("Brand new text nobody translated");
+    Config("lowLatencyFrame");
+    LOG_WARN(
+        "Multi line log message");
+    ImGui::Text("Cont\
+inued text");
+    LoadFont("SegoeUI.ttf");
+}
+'''
+
+TABLE = {
+    "Line one,\nline two.\nTail": "第一行，\n第二行。\n结尾",
+    "Line one,\nline two.\n": "第一行，\n第二行。\n",
+    "Solo": "单独",
+    "A": "甲",
+    "B": "乙",
+    "Tail": "残片",
+    "xy": "不该出现",
+    "Old wording here": "旧措辞",
+}
+
+failures = []
+
+
+def check(cond: bool, what: str) -> None:
+    print(("ok   " if cond else "FAIL ") + what)
+    if not cond:
+        failures.append(what)
+
+
+def joined_runs(text: str) -> list:
+    return ["".join(v for _, _, v in run) for run in L.scan_runs(text)]
+
+
+L.DICT = TABLE
+out, n = L.apply_units(SOURCE)
+runs = joined_runs(out)
+check(n == 2, f"two stretches replaced (got {n})")
+check(TABLE["Line one,\nline two.\nTail"] in runs, "3-piece tooltip became one translated string")
+check(TABLE["Line one,\nline two.\n"] in runs, "2-piece run across an inline comment translated")
+check(out.count("\n") == SOURCE.count("\n"), "line structure kept")
+check("a comment between the pieces" in out and "/* inline */" in out, "comments kept")
+check('"x" FMT "y"' in out, "literals split by a macro are not joined")
+check("Line one,\nnot shown" in runs, "a run without a matching stretch is untouched")
+check(not any("Cont" in v for r in L.scan_runs(SOURCE) for _, _, v in r),
+      "a backslash-continued literal never joins a run")
+out2, n2 = L.apply_units(out)
+check(n2 == 0 and out2 == out, "apply_units is idempotent")
+
+with tempfile.TemporaryDirectory() as tmp:
+    menu = Path(tmp) / "OptiScaler" / "menu"
+    menu.mkdir(parents=True)
+    cpp = menu / "menu_common.cpp"
+    cpp.write_text(SOURCE, encoding="utf-8", newline="\n")
+    dict_path = Path(tmp) / "dict_v10.json"
+    dict_path.write_text(json.dumps(TABLE, ensure_ascii=False), encoding="utf-8")
+
+    data = L.measure_coverage(menu, dict_path)
+    check(data["whole_sentence_keys"] == 2,
+          f"coverage sees 2 whole-sentence keys (got {data['whole_sentence_keys']})")
+    check(data["translated"] == 6,
+          f"whole-sentence keys count as the fragments they cover (got {data['translated']})")
+
+    report = Path(tmp) / "drift.md"
+    L.write_drift_report(menu, dict_path, report)
+    text = report.read_text(encoding="utf-8")
+    check('"Old wording here"' in text and '"Old wording there"' in text,
+          "reworded key is paired with the new upstream text")
+    check('"Brand new text nobody translated"' in text, "untranslated literal is listed")
+    check("not shown" not in text, "LOG_* literals are skipped")
+    check("menu_common.h" not in text, "preprocessor literals are skipped")
+    check("lowLatencyFrame" not in text, "identifiers are not listed as untranslated")
+    check("Multi line log message" not in text, "multi-line LOG_* calls are skipped")
+    check("SegoeUI.ttf" not in text, "file names are not listed as untranslated")
+    check('"Solo"' not in text and "Tail" not in text, "translated literals are not listed")
+
+    L.apply_dict(cpp)
+    final = cpp.read_text(encoding="utf-8")
+    check("单独" in final and "甲" in final and "乙" in final, "fragment keys still applied")
+    check("残片" not in final, "whole-sentence key wins over its fragment keys")
+    check("不该出现" not in final, "literals split by a macro are never joined")
+    check(final.count("\n") == SOURCE.count("\n"), "apply_dict keeps the line count")
+    check(L.apply_dict(cpp) == 0, "second apply_dict reports 0 keys translated")
+
+if failures:
+    print(f"units selftest FAILED ({len(failures)} check(s))")
+    sys.exit(1)
+print("units selftest OK")

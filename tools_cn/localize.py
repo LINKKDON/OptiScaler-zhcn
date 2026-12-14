@@ -8,16 +8,24 @@ target checkout has to be passed explicitly with ``--repo``.
 - Applies tools_cn/dict_v10.json to <repo>/OptiScaler/menu/*.cpp
 - Embeds the CJK font: adds #include and the merge block to menu_common.cpp
 - Idempotent: safe to run multiple times (second run reports 0 keys translated).
+- Whole-sentence keys: a key may also be the joined text of adjacent C++
+  literals ("ab" for `"a" "b"`), so a sentence upstream wraps over several
+  lines is translated as one unit. Those runs are replaced first (the first
+  literal gets the translation, the others become ""); every other literal is
+  then translated on its own exactly as before.
 
 Usage:
     python tools_cn/localize.py --repo src --tools tools_cn
     python tools_cn/localize.py --check-dict --tools tools_cn
     python tools_cn/localize.py --repo src --tools tools_cn --dry-run
 
-The string-substitution core (decode_c / encode_c / process_line / apply_dict /
+The string-substitution core (decode_c / encode_c / process_line /
 FONT_MERGE_BLOCK / apply_font) is kept byte-for-byte identical to the version
-that was validated against the upstream menus. Only the entry point changed.
+that was validated against the upstream menus. apply_dict() only gained the
+apply_units() pre-pass: without a whole-sentence key in the dictionary its
+output is byte-identical to the validated version.
 """
+import difflib
 import json
 import re
 import shutil
@@ -129,21 +137,130 @@ def process_line(line: str, in_block: bool):
     return "".join(out), in_block
 
 
+def scan_runs(text: str) -> list:
+    """Group the string literals of C++ source into runs of adjacent literals.
+
+    Returns one list per run, each item (start, end, value) with
+    text[start:end] being the quoted literal. Literals separated only by
+    whitespace and comments form one run, because C++ concatenates them. The
+    scanning rules match process_line(): // and /* */ comments are skipped,
+    char and raw literals are not special-cased. Anything else between two
+    literals (a comma, a macro such as PRIu64, a u8 prefix) ends the run.
+    A literal that does not close on its own line (backslash-newline
+    continuation) is left out entirely: process_line() works per line and
+    could not rewrite it either, so joining it could swallow a line.
+    """
+    runs, cur = [], []
+    glue = False
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            closed = False
+            while j < n and text[j] != "\n":
+                if text[j] == "\\":
+                    if text[j + 1:j + 2] in ("\n", ""):
+                        break
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                if cur:
+                    runs.append(cur)
+                cur = []
+                glue = False
+                i = j
+                continue
+            lit = (i, j, decode_c(text[i + 1:j - 1]))
+            if cur and glue:
+                cur.append(lit)
+            else:
+                if cur:
+                    runs.append(cur)
+                cur = [lit]
+            glue = True
+            i = j
+            continue
+        if not c.isspace():
+            glue = False
+        i += 1
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def apply_units(text: str):
+    """Translate stretches of adjacent literals whose joined value is a DICT key.
+
+    Within a run the longest matching stretch starting at each literal wins.
+    The first literal of the stretch gets the translation and the others are
+    emptied to "", which keeps the line structure (and so compiler messages
+    and the per-line pass after this one) intact: "x" "" is the same C++
+    string as "x". Returns (new_text, number of stretches replaced).
+    """
+    pieces, last, count = [], 0, 0
+    for run in scan_runs(text):
+        i = 0
+        while i < len(run) - 1:
+            hit = None
+            for j in range(len(run), i + 1, -1):
+                joined = "".join(v for _, _, v in run[i:j])
+                if joined in DICT:
+                    hit = (j, joined, DICT[joined])
+                    break
+            if hit is None:
+                i += 1
+                continue
+            j, joined, value = hit
+            if value != joined:  # an identity entry would never settle
+                start, end, _ = run[i]
+                pieces.append(text[last:start])
+                pieces.append('"' + encode_c(value) + '"')
+                last = end
+                for s, e, _ in run[i + 1:j]:
+                    pieces.append(text[last:s])
+                    pieces.append('""')
+                    last = e
+                count += 1
+            i = j
+    pieces.append(text[last:])
+    return "".join(pieces), count
+
+
 def apply_dict(path: Path) -> int:
     data = path.read_bytes()
     had_bom = data.startswith(b"\xef\xbb\xbf")
     crlf = b"\r\n" in data
     text = data.decode("utf-8-sig")
-    lines = text.splitlines()
+    # Whole-sentence keys first, on the same line-normalised text the per-line
+    # pass works on. encode_c() escapes newlines, so the line split survives.
+    unit_text, unit_count = apply_units("\n".join(text.splitlines()))
+    lines = unit_text.split("\n")
     in_block = False
     for li, line in enumerate(lines):
         lines[li], in_block = process_line(line, in_block)
     new_text = "\n".join(lines)
     if text.endswith("\n") and not new_text.endswith("\n"):
         new_text += "\n"
-    # count replacements
-    cnt = sum(
-        max(0, text.count(f'"{encode_c(k)}"') - new_text.count(f'"{encode_c(k)}"'))
+    # count replacements (measured from unit_text, so a fragment emptied by a
+    # whole-sentence replacement is not counted a second time). A whole-sentence
+    # unit counts once, however many literals it spans, so with such keys in the
+    # dictionary "keys translated" is lower than the number of literals rewritten.
+    cnt = unit_count + sum(
+        max(0, unit_text.count(f'"{encode_c(k)}"') - new_text.count(f'"{encode_c(k)}"'))
         for k in DICT
     )
     path.write_text(new_text, encoding="utf-8-sig" if had_bom else "utf-8",
@@ -695,6 +812,11 @@ def load_dict(path: Path) -> None:
 # quantity this reports is a property of (dictionary, upstream sources), which
 # is exactly what coverage-baseline.json records, so both sides have to be
 # measured on unmodified sources.
+#
+# Whole-sentence keys (see apply_units) never occur as one literal, so they are
+# matched against the joined text of adjacent literals instead, and each one
+# counts as the distinct fragments it covers. Folding a run of fragment keys
+# into one whole-sentence key therefore leaves `translated` where it was.
 GUID_RE = re.compile(r"^\{\{[^}]*\}\}$")
 
 # Percentage points of coverage that may vanish before a ::warning:: is raised
@@ -777,19 +899,31 @@ def measure_coverage(menu: Path, dict_path: Path) -> dict:
 
     literals = set()
     blobs = []
+    runs = []
     for path in sorted(menu.glob("*.cpp")):
         literals.update(_source_literals(path))
-        blobs.append(path.read_text(encoding="utf-8", errors="replace"))
+        text = path.read_text(encoding="utf-8", errors="replace")
+        blobs.append(text)
+        runs.extend([v for _, _, v in run] for run in scan_runs(text))
     blob = "".join(blobs)
 
     countable = {v for v in literals if _is_countable_literal(v)}
-    covered = sum(1 for key in table if f'"{encode_c(key)}"' in blob)
+    live = {key for key in table if f'"{encode_c(key)}"' in blob}
+    # Same matching as apply_units() (longest stretch first, then skip past it),
+    # so overlapping whole-sentence keys cannot be counted twice.
+    covered_set = set(live)
+    whole = set()
+    for parts in runs:
+        for i, j in _stretch_hits(parts, table):
+            whole.add("".join(parts[i:j]))
+            covered_set.update(part for part in parts[i:j] if part)
+    covered = len(covered_set)
 
     total = len(countable)
     percent = (100.0 * covered / total) if total else 0.0
     return {"translated": covered, "total": total, "percent": round(percent, 1),
             "dictionary_entries": len(table),
-            "files": len(blobs)}
+            "files": len(blobs), "whole_sentence_keys": len(whole)}
 
 
 def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
@@ -890,6 +1024,174 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
     return 0
 
 
+# --------------------------------------------------------------------------- #
+# drift report (advisory; the build workflows append it to the Step Summary)
+# --------------------------------------------------------------------------- #
+LOG_CALL_RE = re.compile(r"\bLOG_[A-Z_]+\s*\(\s*$")
+DRIFT_CUTOFF = 0.6
+# Short keys match almost anything at 0.6 ("AntiLag 2" ~ "Vulkan AntiLag"), so
+# keys shorter than DRIFT_SHORT need a closer match to be called a rewording.
+DRIFT_SHORT = 16
+DRIFT_SHORT_CUTOFF = 0.8
+# Lower-case and camelCase identifiers ("fg_reprojection", "lowLatencyFrame")
+# and bare ImGui ids ("##FrameTime") are config names and ids, never the new
+# wording of a menu label.
+IDENT_RE = re.compile(r"^(?:[a-z][A-Za-z0-9_.\-]*|##\S*)$")
+# File names ("SegoeUI.ttf", "nvngx.dll") are never menu wording either.
+FILE_RE = re.compile(r"\.(?:ttf|ttc|otf|dll|exe|ini|json|log|h|hpp|cpp|txt)$", re.I)
+# Literals on preprocessor lines (#include "pch.h") never reach the menu.
+PREPROC_RE = re.compile(r"^\s*#")
+
+
+def _drift_candidates(key: str, pool, n: int = 2) -> list:
+    """The closest untranslated upstream texts for one dead key, best first."""
+    cutoff = DRIFT_CUTOFF if len(key) >= DRIFT_SHORT else DRIFT_SHORT_CUTOFF
+    sm = difflib.SequenceMatcher()
+    sm.set_seq2(key)
+    scored = []
+    for cand in pool:
+        if IDENT_RE.match(cand) or FILE_RE.search(cand):
+            continue
+        sm.set_seq1(cand)
+        if sm.real_quick_ratio() < cutoff or sm.quick_ratio() < cutoff:
+            continue
+        ratio = sm.ratio()
+        if ratio >= cutoff:
+            scored.append((ratio, cand))
+    scored.sort(key=lambda item: -item[0])
+    return [cand for _, cand in scored[:n]]
+
+
+def _stretches(runs) -> dict:
+    """Joined text -> fragments, for every stretch of >= 2 adjacent literals."""
+    out = {}
+    for parts in runs:
+        for i in range(len(parts) - 1):
+            for j in range(i + 2, len(parts) + 1):
+                out.setdefault("".join(parts[i:j]), parts[i:j])
+    return out
+
+
+def _stretch_hits(parts: list, table: dict) -> list:
+    """The (i, j) stretches of one run that apply_units() replaces, in order."""
+    hits, i = [], 0
+    while i < len(parts) - 1:
+        for j in range(len(parts), i + 1, -1):
+            if "".join(parts[i:j]) in table:
+                hits.append((i, j))
+                i = j
+                break
+        else:
+            i += 1
+    return hits
+
+
+def _covered_parts(parts: list, table: dict) -> list:
+    """Which literals of one run end up translated, mirroring apply_dict()."""
+    done = [p in table for p in parts]
+    for i, j in _stretch_hits(parts, table):
+        done[i:j] = [True] * (j - i)
+    return done
+
+
+def _j(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def write_drift_report(menu: Path, dict_path: Path, out_path: Path) -> dict:
+    """Write a markdown drift report for one pristine menu directory. Read-only.
+
+    Lists (1) dictionary keys this upstream no longer contains that have a close
+    match among the untranslated upstream text - most likely rewordings, shown
+    with the old translation next to the new text - and (2) every untranslated
+    unit, where a run of adjacent literals is one unit whose joined text is a
+    ready-to-use whole-sentence key. Literals handed straight to LOG_* are
+    skipped: they never reach the menu.
+    """
+    table = json.loads(dict_path.read_text(encoding="utf-8"))
+    blobs, units, n_log = [], [], 0
+    for path in sorted(menu.glob("*.cpp")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        blobs.append(text)
+        for run in scan_runs(text):
+            start = run[0][0]
+            line_no = text.count("\n", 0, start) + 1
+            prefix = text[text.rfind("\n", 0, start) + 1:start]
+            if PREPROC_RE.match(prefix):
+                continue
+            units.append((f"{path.name}:{line_no}", [v for _, _, v in run],
+                          bool(LOG_CALL_RE.search(text[max(0, start - 200):start]))))
+    blob = "".join(blobs)
+    stretches = _stretches([parts for _, parts, _ in units])
+    live = {k for k in table if f'"{encode_c(k)}"' in blob or k in stretches}
+
+    untranslated, where = [], {}
+    for loc, parts, is_log in units:
+        if is_log:
+            n_log += 1
+            continue
+        missing = [p for p, ok in zip(parts, _covered_parts(parts, table))
+                   if not ok and _is_countable_literal(p) and not IDENT_RE.match(p)
+                   and not FILE_RE.search(p)]
+        if not missing:
+            continue
+        key = "".join(parts)
+        if key in where:
+            continue
+        where[key] = loc
+        untranslated.append((loc, key, len(missing), len(parts)))
+        for p in missing:
+            where.setdefault(p, loc)
+
+    pool = list(where)
+    dead = sorted(set(table) - live)
+    reworded = []
+    for key in dead:
+        cands = _drift_candidates(key, pool)
+        if cands:
+            reworded.append((key, cands))
+
+    out = [
+        "### 汉化漂移报告 / drift report",
+        "",
+        f"- 上游菜单字面量单元：{len(units) - n_log}（相邻字面量拼接算一个单元；"
+        f"另有 {n_log} 个 LOG_* 日志单元不计）",
+        f"- 未翻译单元：{len(untranslated)}",
+        f"- 字典条目：{len(table)}，在这份上游源码里失效：{len(dead)}，"
+        f"其中疑似被改写（有相近的未翻译新原文）：{len(reworded)}",
+        "",
+        "失效的 key 不必删除，用 `upstream_ref` 构建旧 tag 时还会用到。疑似被改写的条目："
+        "把新原文作为 key 加进 `tools_cn/dict_v10.json`，旧译文可以改改沿用。"
+        "相邻字面量拼成的整句可以直接作为一个 key 整句翻译。",
+        "",
+    ]
+    if reworded:
+        out += [f"#### 疑似被上游改写的 key（{len(reworded)}）", "", "```text"]
+        for key, cands in reworded:
+            out.append(f"- {_j(key)}")
+            out.append(f"    原译文：{_j(table[key])}")
+            for cand in cands:
+                out.append(f"    新原文：{_j(cand)}  ({where[cand]})")
+        out += ["```", ""]
+    out += [f"<details><summary>未翻译单元（{len(untranslated)}，按位置排序；"
+            f"每行的 JSON 字符串可直接作为字典 key）</summary>", "", "```text"]
+    for loc, key, missing, parts in untranslated:
+        tag = f"  [{missing}/{parts} 段未译]" if parts > 1 else ""
+        out.append(f"{loc}  {_j(key)}{tag}")
+    out += ["```", "", "</details>", ""]
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(out), encoding="utf-8", newline="\n")
+    summary = {"units": len(units) - n_log, "log_units": n_log,
+               "untranslated": len(untranslated), "dead_keys": len(dead),
+               "likely_reworded": len(reworded)}
+    print(f"drift report: {summary['units']} units ({n_log} LOG_* skipped), "
+          f"{summary['untranslated']} untranslated, {summary['dead_keys']} dead keys, "
+          f"{summary['likely_reworded']} likely reworded -> {out_path}")
+    return summary
+
+
 def main() -> int:
     global REPO, MENU, DICT_PATH
 
@@ -922,6 +1224,10 @@ def main() -> int:
     ap.add_argument("--max-drop", type=int, default=20,
                     help="with --coverage: how many keys may be lost before this "
                          "becomes a hard failure (default: 20)")
+    ap.add_argument("--drift-report", type=Path,
+                    help="write a markdown report of dead dictionary keys (with the "
+                         "closest new upstream text) and untranslated literals; "
+                         "read-only, can be combined with --coverage")
     args = ap.parse_args()
 
     tools = args.tools.resolve()
@@ -943,11 +1249,20 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    if args.coverage:
+    if args.coverage or args.drift_report:
         # Read-only, like --verify: it reports, it never rewrites the tree.
         print(f"repository: {REPO}")
-        return run_coverage(MENU, DICT_PATH, args.baseline, args.coverage_json,
-                            args.max_drop)
+        rc = 0
+        if args.coverage:
+            rc = run_coverage(MENU, DICT_PATH, args.baseline, args.coverage_json,
+                              args.max_drop)
+        if args.drift_report:
+            # Advisory only: a broken report must never change the verdict.
+            try:
+                write_drift_report(MENU, DICT_PATH, args.drift_report)
+            except Exception as exc:  # noqa: BLE001
+                print(f"::warning::could not write the drift report: {exc}")
+        return rc
 
     if args.verify:
         # Read-only mode: the dictionary is irrelevant, only the injected state

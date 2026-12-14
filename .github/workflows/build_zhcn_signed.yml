@@ -260,7 +260,14 @@ jobs:
           # upstream deleting UI legitimately lowers translated, and the fix is
           # to re-record tools_cn/coverage-baseline.json after reviewing it.
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json
+          # The baseline tracks master. An older upstream tag (upstream_ref)
+          # naturally sits below it, so for those builds the gate only reports.
+          $gate = @()
+          if ($env:UPSTREAM_REF -and $env:UPSTREAM_REF -ne "master") {
+            $gate = @('--max-drop', '1000000')
+            Write-Host "upstream_ref $($env:UPSTREAM_REF): coverage is reported, not gated (the baseline tracks master)"
+          }
+          python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json --drift-report dist/drift-report.md @gate
           $code = $LASTEXITCODE
 
           # The summary is written whatever the verdict is, so a failed run still
@@ -307,6 +314,12 @@ jobs:
           else {
             '### 汉化覆盖率 / translation coverage' | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
             '覆盖率测量没有产出 dist/coverage.json，见上一步日志。' | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+          # Advisory: dead keys with the closest new upstream text, plus every
+          # untranslated unit. localize.py never lets the report change the
+          # verdict; it is here so a failed gate comes with its worklist.
+          if (Test-Path dist/drift-report.md) {
+            Get-Content -Raw -Encoding utf8 dist/drift-report.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
           if ($code -ne 0) { exit $code }
 

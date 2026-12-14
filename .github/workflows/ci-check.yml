@@ -40,6 +40,9 @@ jobs:
       - name: Anchor drift regression test
         run: python3 tools_cn/selftests/run_drift_selftest.py
 
+      - name: Whole-sentence key and drift report self test
+        run: python3 tools_cn/selftests/run_units_selftest.py
+
       - name: verify_binary.py self test
         # The real artifact check can only run on the Windows build, so its
         # logic is pinned here against synthetic files: a hit must pass, a miss
