@@ -22,7 +22,7 @@
 
 ## 汉化范围与已知限制
 
-- **菜单**：翻译 `OptiScaler/menu/*.cpp` 的 UI 字面量，当前覆盖率 **71.6%**（1394 / 1946，上游 master `c8603e5`）。没跟上的显示英文。
+- **菜单**：翻译 `OptiScaler/menu/*.cpp` 的 UI 字面量，当前覆盖率 **77.7%**（1535 / 1975，上游 master `08d1e64`；门禁基线 1535，见 `tools_cn/coverage-baseline.json`）。没跟上的显示英文。
 - **运行时填入的内容**（`{}` / `%s` 处的后端名等）和用 `+` 拼接的串只能逐段翻译或保留英文。
 - **ini 只译注释**，key、`[Section]`、取值不动。
 - overlay 提示、后端日志不翻译；overlay 被换了字体时中文会显示方块。
@@ -158,7 +158,7 @@ OptiScaler 版权归上游作者所有，本仓库产出的 `OptiScaler.dll` 是
 
 ## 字体许可
 
-DLL 内嵌的中文字体子集来自 **Microsoft YaHei（微软雅黑）**，仅作为补丁的一部分随附分发。仓库只保存 984 码位的子集，不保存原始 `msyh.ttc`。如有顾虑，可换成开源字体（如思源黑体 / Noto Sans CJK，SIL OFL）重新构建：
+DLL 内嵌的中文字体子集来自 **Microsoft YaHei（微软雅黑）**，仅作为补丁的一部分随附分发。仓库只保存 1011 码位的子集（与 `dict_v10.json` 实际用字一致），不保存原始 `msyh.ttc`。如有顾虑，可换成开源字体（如思源黑体 / Noto Sans CJK，SIL OFL）重新构建：
 
 ```powershell
 python tools_cn/build_font.py --source C:\path\to\SourceHanSans.ttc --ttf-out tools_cn/msyh_cjk.ttf

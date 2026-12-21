@@ -37,6 +37,9 @@ jobs:
       - name: stb_compress / stb_decompress round-trip self test
         run: python3 tools_cn/build_font.py --selftest
 
+      - name: Dictionary glyph coverage against the bundled subset
+        run: python3 tools_cn/build_font.py --check
+
       - name: Anchor drift regression test
         run: python3 tools_cn/selftests/run_drift_selftest.py
 

@@ -28,6 +28,7 @@ output is byte-identical to the validated version.
 """
 import difflib
 import json
+import os
 import re
 import shutil
 import sys
@@ -824,6 +825,23 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
         for k, v in bad_brace[:10]:
             print(f"        {k!r} -> {v!r}", file=sys.stderr)
 
+    # A filesystem path component is not UI text. "Fonts" is
+    # std::filesystem::path(windowsDir) / L"Fonts" in menu_common.cpp (the
+    # directory the theme font is loaded from): translating it turns the path
+    # into C:\Windows\字体, every AddFontFromFileTTF call fails and the user
+    # only sees "the theme font did nothing". Keep the known path components
+    # untranslated so a later batch cannot re-introduce the bug.
+    path_components = {"Fonts", "fonts"}
+    bad_paths = [(k, v) for k, v in data.items()
+                 if k in path_components and str(v) != k]
+    if bad_paths:
+        failures += 1
+        print(f"  FAIL filesystem path component translated ({len(bad_paths)}):",
+              file=sys.stderr)
+        for k, v in bad_paths[:10]:
+            print(f"        {k!r} -> {v!r} (path component, must stay as is)",
+                  file=sys.stderr)
+
     folded = {}
     for k in data:
         folded.setdefault(k.casefold(), []).append(k)
@@ -1027,17 +1045,28 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
             print(f"ERROR: {baseline_path} is not a coverage baseline (no "
                   f"'translated' field)", file=sys.stderr)
             return 2
+        if "total" not in recorded:
+            # Without a recorded total the percent guard disables itself: the
+            # baseline percent would be computed against the *current* total, so
+            # "upstream added 200 untranslated strings" would read as no change.
+            # A baseline without a total is malformed, not lenient.
+            print(f"ERROR: {baseline_path} has no 'total' field, so the percent "
+                  f"guard cannot work; re-record it (localize.py --coverage "
+                  f"--coverage-json) or add the total by hand", file=sys.stderr)
+            return 2
         recorded_baseline = recorded
         baseline = int(recorded["translated"])
         upstream_sha = str(recorded.get("upstream_sha", ""))
 
     delta = data["translated"] - baseline
     baseline_total = data["total"]
-    if isinstance(recorded_baseline, dict) and "total" in recorded_baseline:
+    if isinstance(recorded_baseline, dict):
         try:
             baseline_total = int(recorded_baseline["total"])
         except (TypeError, ValueError):
-            baseline_total = data["total"]
+            print(f"ERROR: {baseline_path} has a non-numeric 'total' "
+                  f"({recorded_baseline['total']!r})", file=sys.stderr)
+            return 2
     baseline_percent = (round(100.0 * baseline / baseline_total, 1)
                         if baseline_total else 0.0)
     percent_delta = round(data["percent"] - baseline_percent, 1)
@@ -1049,6 +1078,18 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
           f"menu sources scanned: {data['files']}")
     if upstream_sha:
         print(f"  baseline recorded against upstream {upstream_sha}")
+        # The delta only means something when both numbers come from the same
+        # upstream tree. The build workflows export the commit they checked out;
+        # a mismatch is how a stale baseline slips past the gate unnoticed, so
+        # say it out loud (advisory: --max-drop still decides the verdict).
+        checked_out = os.environ.get("UPSTREAM_SHA", "").strip()
+        if checked_out and not (checked_out.startswith(upstream_sha[:7])
+                                or upstream_sha.startswith(checked_out[:7])):
+            print(f"::warning::the baseline was recorded against upstream "
+                  f"{upstream_sha[:12]} but this build checks out "
+                  f"{checked_out[:12]}; delta {delta:+d} compares different "
+                  f"trees. Re-record tools_cn/coverage-baseline.json against "
+                  f"the checked-out commit.")
 
     # baseline_total is the `total` that was recorded alongside `translated` in
     # the baseline file. It is what makes percent_delta meaningful: without it a

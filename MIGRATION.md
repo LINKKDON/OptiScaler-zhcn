@@ -165,7 +165,7 @@ git push -u origin main
 
 ## 四、遗留问题
 
-- **字体许可**：内嵌子集来自 Microsoft YaHei，与 GPL-3.0 公开分发存在法律灰区（字体 name 表 nid=0 含 `© 2024 Microsoft Corporation`、nid=13 有用途限制、OS/2 `fsType = 0x0008` 允许可编辑嵌入）。建议后续换成思源黑体 / Noto Sans CJK（SIL OFL）彻底规避。当前策略是在 README 里明确声明，且不分发字体文件本身。
+- **字体许可**：内嵌子集来自 Microsoft YaHei，与 GPL-3.0 公开分发存在法律灰区（字体 name 表 nid=0 含 `© 2024 Microsoft Corporation`、nid=13 有用途限制、OS/2 `fsType = 0x0008` 允许可编辑嵌入）。建议后续换成思源黑体 / Noto Sans CJK（SIL OFL）彻底规避。当前策略是在 README 里明确声明；仓库只提交菜单用字的子集（`tools_cn/msyh_cjk.ttf`），不提交原始 `msyh.ttc`，Release 也只把它内嵌进 DLL 而不单独分发。
 - **`dict_ini.json` 覆盖上游全部注释**：上游 `OptiScaler.ini` 有 902 条注释行、696 个唯一 key，字典已全部收录；上游若新增注释，未命中的行会原样保留英文，`--report` 可统计未命中数，`--lint-dict` 可反向检查字典里有没有已经过时的 key。
 - **`std::format` 动态拼接文案**：字典无法整串匹配，这部分永远翻不到。要彻底解决需要改上游代码引入 `tr()` 类接口，属于上游的事。
 - **版本号来源容错**：上游不同快照的 `resource.h` 位置/是否存在不一致，工作流找不到那四个宏时会退回用 `git describe` 派生的文件名并打 `::warning::`，不会卡死构建。
