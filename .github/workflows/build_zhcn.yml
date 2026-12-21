@@ -254,6 +254,10 @@ jobs:
       - name: Report the translation coverage
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
+        env:
+          # localize.py --coverage warns when the baseline was recorded against
+          # a different upstream commit than the one checked out here.
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
         run: |
           # Runs BEFORE the injection on purpose. --coverage compares the
           # dictionary against the pristine upstream sources; once localize.py
