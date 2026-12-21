@@ -106,14 +106,17 @@ jobs:
           check ini "OptiScaler.ini 注释翻译与 --check" \
             bash -c 'python3 self/tools_cn/localize_ini.py --ini src/OptiScaler.ini --dict self/tools_cn/dict_ini.json --out dist/OptiScaler.ini --report && python3 self/tools_cn/localize_ini.py --ini src/OptiScaler.ini --dict self/tools_cn/dict_ini.json --out dist/OptiScaler.ini --check'
 
-          # Losing translations within the builds' 20-key budget is only a
-          # warning there, but it is exactly what this watch exists for.
+          # Losing translations within the builds' max_drop budget is only a
+          # warning there, but it is exactly what this watch exists for. The
+          # budget is read from coverage.json so this message cannot drift
+          # away from the number build_zhcn*.yml actually enforce.
           translated=""
           if [ -f dist/coverage.json ]; then
             delta="$(python3 -c 'import json; print(json.load(open("dist/coverage.json"))["delta"])')"
             translated="$(python3 -c 'import json; print(json.load(open("dist/coverage.json"))["translated"])')"
+            max_drop="$(python3 -c 'import json; print(json.load(open("dist/coverage.json")).get("max_drop", 20))')"
             if [ "$delta" -lt 0 ] && [[ "$problems" != *coverage,* ]]; then
-              rows+="| \`coverage-drop\` | **注意** | translated 比基线少 $(( -delta )) 条，还在构建的 20 条预算内 |"$'\n'
+              rows+="| \`coverage-drop\` | **注意** | translated 比基线少 $(( -delta )) 条，还在构建的 $max_drop 条预算内 |"$'\n'
               problems+="coverage-drop,"
             fi
           fi

@@ -96,7 +96,7 @@ optiscaler/OptiScaler（上游，GPL-3.0）
 
 ## 本地构建
 
-依赖：Windows x64、VS 2022（C++ 桌面开发）、Python 3.10+ 与 `fonttools`、7-Zip。字体子集 `tools_cn/msyh_cjk.ttf` 已随仓库提交。
+依赖：Windows x64、VS 2022（C++ 桌面开发）、Python 3.10+ 与 `fonttools`、7-Zip。字体子集 `tools_cn/noto_cjk.ttf`（Noto Sans SC Regular，SIL OFL 1.1）已随仓库提交。
 
 ```powershell
 git clone --depth 1 --recurse-submodules https://github.com/optiscaler/OptiScaler.git src
@@ -108,10 +108,10 @@ msbuild src/OptiScaler.sln /m /p:Configuration=Release /verbosity:minimal
 python tools_cn/verify_binary.py --dll src/x64/Release/a/OptiScaler.dll --expect-from dist/injected-strings.json
 ```
 
-注入是幂等的，重复运行不会叠加。字典新增了子集里没有的字时，重新生成子集：
+注入是幂等的，重复运行不会叠加。字典新增了子集里没有的字时，重新生成子集（源字体用 Noto Sans SC Regular 静态 TTF：取 <https://github.com/google/fonts> 的 `ofl/notosanssc/NotoSansSC[wght].ttf`，用 `fontTools.varLib.instancer` 固定 `wght=400` 导出即可）：
 
 ```powershell
-python tools_cn/build_font.py --source C:\Windows\Fonts\msyh.ttc --ttf-out tools_cn/msyh_cjk.ttf
+python tools_cn/build_font.py --source NotoSansSC-Regular.ttf --ttf-out tools_cn/noto_cjk.ttf
 ```
 
 ## 工具与自检
@@ -146,7 +146,8 @@ tools_cn/
   dict_v10.json      菜单字典
   dict_ini.json      ini 注释字典
   coverage-baseline.json  覆盖率基线
-  msyh_cjk.ttf       字体子集
+  noto_cjk.ttf       字体子集（Noto Sans SC Regular，SIL OFL 1.1）
+  OFL-NotoSansSC.txt 字体子集的许可证
   selftests/         自测与夹具
 ```
 
@@ -158,10 +159,10 @@ OptiScaler 版权归上游作者所有，本仓库产出的 `OptiScaler.dll` 是
 
 ## 字体许可
 
-DLL 内嵌的中文字体子集来自 **Microsoft YaHei（微软雅黑）**，仅作为补丁的一部分随附分发。仓库只保存 1011 码位的子集（与 `dict_v10.json` 实际用字一致），不保存原始 `msyh.ttc`。如有顾虑，可换成开源字体（如思源黑体 / Noto Sans CJK，SIL OFL）重新构建：
+DLL 内嵌的中文字体子集来自 **Noto Sans SC Regular**（SIL Open Font License 1.1），仅作为补丁的一部分随附分发。仓库只保存 1011 码位的子集（`tools_cn/noto_cjk.ttf`，与 `dict_v10.json` 实际用字一致），不保存原始字体；许可证全文见 `tools_cn/OFL-NotoSansSC.txt`。要换别的 OFL 字体（如思源黑体）重新构建：
 
 ```powershell
-python tools_cn/build_font.py --source C:\path\to\SourceHanSans.ttc --ttf-out tools_cn/msyh_cjk.ttf
+python tools_cn/build_font.py --source SourceHanSansSC-Regular.otf --ttf-out tools_cn/noto_cjk.ttf
 ```
 
 ## 相关

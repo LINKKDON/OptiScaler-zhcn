@@ -44,13 +44,10 @@ env:
   # fallback is required: a `schedule` run has no `inputs` context at all, so
   # `inputs.upstream_ref` evaluates to an empty string there.
   UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
-  # Three level font fallback, implemented in tools_cn/build_font.py:
-  #   tools_cn/msyh_cjk.ttf  ->  C:\Windows\Fonts\msyh.ttc  ->  hard error
-  # The font step only passes --source when WINDOWS_FONT actually exists on the
-  # runner; otherwise it lets the script walk the chain itself, which prefers
-  # the committed tools_cn/msyh_cjk.ttf and fails loudly with the
-  # "commit the 592 KB subset" hint if that is missing too.
-  WINDOWS_FONT: C:\Windows\Fonts\msyh.ttc
+  # The font step embeds the committed subset (tools_cn/noto_cjk.ttf, Noto
+  # Sans SC Regular, SIL OFL 1.1) - the same file the dictionary glyph coverage
+  # is checked against. No system-font override: a runner that happens to ship
+  # a different CJK font must not change what the DLL embeds.
 
 jobs:
   build:
@@ -235,20 +232,12 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
         run: |
-          # build_font.py resolves its own font source: bundled
-          # tools_cn/msyh_cjk.ttf first, then the system file, then a hard error
-          # telling the maintainer to commit the 592 KB subset. WINDOWS_FONT is
-          # only passed along when it actually exists on the runner, so the
-          # tool's own fallback chain stays in charge.
-          $fontArgs = @('--out', 'src/OptiScaler/menu/font', '--dict', 'self/tools_cn/dict_v10.json')
-          if ($env:WINDOWS_FONT -and (Test-Path -LiteralPath $env:WINDOWS_FONT)) {
-            Write-Host "using system font $env:WINDOWS_FONT"
-            $fontArgs += @('--source', $env:WINDOWS_FONT)
-          }
-          else {
-            Write-Host "system font not present, letting build_font.py fall back"
-          }
-          python self/tools_cn/build_font.py @fontArgs
+          # build_font.py embeds the committed subset (tools_cn/noto_cjk.ttf,
+          # Noto Sans SC Regular, SIL OFL 1.1) and fails loudly when it is
+          # missing. The subset is what the dictionary glyph coverage was
+          # verified against, so no system font is passed in: a runner that
+          # ships a different CJK font must not change what the DLL embeds.
+          python self/tools_cn/build_font.py --out src/OptiScaler/menu/font --dict self/tools_cn/dict_v10.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Report the translation coverage
@@ -315,15 +304,21 @@ jobs:
             }
             $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
             # Two independent signals, and only one of them can fail the build:
-            #   delta         = translated - baseline. Falling below -20 is fatal
-            #                   (upstream reworded the UI and we lost real
-            #                   translations); the tool exits non-zero for that.
+            #   delta         = translated - baseline. Falling below the budget
+            #                   is fatal (upstream reworded the UI and we lost
+            #                   real translations); localize.py exits non-zero
+            #                   for that using the same budget. Read it from
+            #                   coverage.json instead of hardcoding it here: the
+            #                   default lives in localize.py (--max-drop) and
+            #                   the two must not drift apart.
             #   percent_delta = percent - baseline_percent. Falling while delta is
-            #                   still >= 0 means `total` grew - upstream added UI
-            #                   strings nobody has translated yet. That is normal
-            #                   drift, so localize.py only emits a ::warning:: and
-            #                   still exits 0. Never turn it into a failure here.
-            if (-not $c.report_only -and $pdelta -lt -5.0 -and $delta -ge -20) {
+            #                   still within budget means `total` grew - upstream
+            #                   added UI strings nobody has translated yet. That
+            #                   is normal drift, so localize.py only emits a
+            #                   ::warning:: and still exits 0. Never turn it into
+            #                   a failure here.
+            $maxDrop = [int]$c.max_drop
+            if (-not $c.report_only -and $pdelta -lt -5.0 -and $delta -ge -$maxDrop) {
               $added = [int]$c.total - [int]$c.baseline_total
               '> 注意：覆盖率从 {0}% 降到 {1}%（上游新增 {2} 条未翻译字面量）。' -f $c.baseline_percent, $c.percent, $added |
                 Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
@@ -497,7 +492,7 @@ jobs:
           Write-Host "version  : $version"
           Write-Host "filename : $filename"
 
-      - name: Package OptiScaler.dll and OptiScaler.ini
+      - name: Package OptiScaler.dll, OptiScaler.ini and the font licence
         if: steps.check.outputs.skip != 'true'
         shell: pwsh
         env:
@@ -507,12 +502,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           Copy-Item "src/x64/Release/a/OptiScaler.dll" $staging -Force
           Copy-Item "src/x64/Release/a/OptiScaler.ini" $staging -Force
+          # SIL OFL 1.1 section 2 wants the copyright notice and the licence
+          # text to travel with every copy of the font. The font itself only
+          # exists inside the DLL, so the licence goes into the archive.
+          Copy-Item "self/tools_cn/OFL-NotoSansSC.txt" $staging -Force
           $archive = Join-Path (Resolve-Path "dist").Path $env:ARCHIVE
-          # Run 7z from inside the staging folder with bare file names: the two
+          # Run 7z from inside the staging folder with bare file names: the
           # entries are then stored flat, with no directory prefix inside the .7z.
           Push-Location $staging
           try {
-            7z a -t7z -mx=9 "$archive" OptiScaler.dll OptiScaler.ini
+            7z a -t7z -mx=9 "$archive" OptiScaler.dll OptiScaler.ini OFL-NotoSansSC.txt
             if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
           }
           finally { Pop-Location }
@@ -808,7 +807,6 @@ jobs:
         env:
           UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
           UPSTREAM_DESCRIBE: ${{ steps.upstream.outputs.describe }}
-          VERSION: ${{ steps.version.outputs.version }}
           ARCHIVE: ${{ steps.version.outputs.archive }}
           UPSTREAM_REF: ${{ env.UPSTREAM_REF }}
         run: |
@@ -855,7 +853,7 @@ jobs:
           else {
             $env:COVERAGE = "覆盖率数据缺失（dist/coverage.json 未生成），见构建日志"
           }
-          python self/tools_cn/render_notes.py --template self/.github/release-notes-auto.md --out dist/notes.md --require UPSTREAM_SHA UPSTREAM_DESCRIBE BUILD_DATE ARCHIVE VERSION BUILD_TARGET_NOTICE COVERAGE
+          python self/tools_cn/render_notes.py --template self/.github/release-notes-auto.md --out dist/notes.md --require UPSTREAM_SHA UPSTREAM_DESCRIBE BUILD_DATE ARCHIVE BUILD_TARGET_NOTICE COVERAGE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload the build artifacts

@@ -164,6 +164,24 @@ with tempfile.TemporaryDirectory() as tmp:
     check(L.check_dict(good) == 0, "check_dict accepts '100% is' translated as '100%%'")
     check(L.check_dict(bad) == 1, "check_dict still rejects a dropped %d")
 
+    # Case-only duplicate keys: upstream really does use both spellings, so the
+    # pair may stay as long as it reads the same way. Two different translations
+    # for one upstream label is a real inconsistency and must fail the check.
+    same = Path(tmp) / "same-case.json"
+    same.write_text(json.dumps({"ON": "开", "On": "开"}, ensure_ascii=False),
+                    encoding="utf-8", newline="\n")
+    mixed = Path(tmp) / "mixed-case.json"
+    mixed.write_text(json.dumps({"Display Res. MV": "显示分辨率运动矢量",
+                                 "Display res. MV": "显示分辨率 MV"},
+                                ensure_ascii=False),
+                     encoding="utf-8", newline="\n")
+    check(L.check_dict(same) == 0,
+          "check_dict tolerates case variants that share one translation")
+    check(L.check_dict(same, strict_case_dup=True) == 1,
+          "--strict-case-dup turns even the shared-translation pair into a failure")
+    check(L.check_dict(mixed) == 1,
+          "check_dict rejects case variants with different translations")
+
 if failures:
     print(f"units selftest FAILED ({len(failures)} check(s))")
     sys.exit(1)

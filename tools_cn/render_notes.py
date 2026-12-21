@@ -10,7 +10,7 @@ Usage:
     python tools_cn/render_notes.py \\
         --template .github/release-notes-auto.md \\
         --out dist/notes.md \\
-        --require ARCHIVE VERSION UPSTREAM_SHA
+        --require ARCHIVE UPSTREAM_SHA
 
 Any ``{{NAME}}`` that is not present in the environment is a hard error, so a
 typo in the template can never ship a release note with a literal placeholder.

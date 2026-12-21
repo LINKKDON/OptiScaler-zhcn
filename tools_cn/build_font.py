@@ -49,8 +49,7 @@ HERE = Path(__file__).resolve().parent
 MENU: Path | None = None
 FONT_HEADER: Path | None = None
 
-DEFAULT_SOURCE_WINDOWS = Path(r"C:\Windows\Fonts\msyh.ttc")
-BUNDLED_SOURCE = HERE / "msyh_cjk.ttf"
+BUNDLED_SOURCE = HERE / "noto_cjk.ttf"
 DEFAULT_DICT = HERE / "dict_v10.json"
 
 # Extra punctuation that appears in the UI but may not be reachable from the dict.
@@ -301,7 +300,7 @@ def stb_decompress(data: bytes) -> bytes:
 # --------------------------------------------------------------------------- #
 # header emission (same shape as binary_to_compressed_c -u8)
 # --------------------------------------------------------------------------- #
-def write_header(blob: bytes, out_path: Path, symbol: str = "cjk", source_name: str = "msyh_cjk.ttf") -> None:
+def write_header(blob: bytes, out_path: Path, source_name: str, symbol: str = "cjk") -> None:
     """Emit the same shape as `binary_to_compressed_c -u8`.
 
     The reference tool starts a new line whenever the current line already holds
@@ -349,20 +348,19 @@ def cmap_of(path: Path, index: int = 0) -> dict:
 # resolution helpers
 # --------------------------------------------------------------------------- #
 def resolve_source(explicit: str | None) -> Path | None:
-    """Three level fallback: bundled TTF -> Windows msyh.ttc -> None.
+    """Bundled subset (tools_cn/noto_cjk.ttf) or an explicit --source.
 
-    The bundled subset makes CI deterministic: `C:\\Windows\\Fonts\\msyh.ttc`
-    only exists on a machine with the Chinese font pack installed, and nothing
-    guarantees that on a `windows-latest` runner.
+    The bundled subset is the only automatic source: it is what the dictionary
+    glyph coverage was verified against, so CI and local builds embed the same
+    font. There is no system-font fallback on purpose - a checkout without the
+    bundled file must say so, not silently pick whatever CJK font happens to be
+    installed (that is how a build ends up embedding a font nobody reviewed).
     """
     if explicit:
         return Path(explicit)
     if BUNDLED_SOURCE.exists():
         print(f"      source: bundled {BUNDLED_SOURCE}")
         return BUNDLED_SOURCE
-    if DEFAULT_SOURCE_WINDOWS.exists():
-        print(f"      source: system {DEFAULT_SOURCE_WINDOWS}")
-        return DEFAULT_SOURCE_WINDOWS
     return None
 
 
@@ -370,11 +368,10 @@ def source_missing_message() -> str:
     return (
         "ERROR: no usable CJK source font found.\n"
         f"  tried: {BUNDLED_SOURCE}\n"
-        f"  tried: {DEFAULT_SOURCE_WINDOWS}\n"
-        "  Fix: commit the ~592 KB subset as tools_cn/msyh_cjk.ttf "
-        "(generate it once on a Windows box with:\n"
-        "        python tools_cn/build_font.py --source C:\\Windows\\Fonts\\msyh.ttc "
-        "--ttf-out tools_cn/msyh_cjk.ttf)\n"
+        "  Fix: commit the subset as tools_cn/noto_cjk.ttf (Noto Sans SC Regular,\n"
+        "  SIL OFL 1.1; generate it from the static NotoSansSC-Regular.ttf with:\n"
+        "        python tools_cn/build_font.py --source NotoSansSC-Regular.ttf "
+        "--ttf-out tools_cn/noto_cjk.ttf)\n"
         "  or pass --source explicitly."
     )
 
@@ -468,7 +465,7 @@ def run_build(src: Path, index: int, dict_path: Path, out_dir: Path,
     from fontTools.ttLib import TTFont
 
     tmpdir = Path(tempfile.mkdtemp(prefix="cjkfont-"))
-    subset_path = ttf_out if ttf_out else tmpdir / "msyh_cjk.ttf"
+    subset_path = ttf_out if ttf_out else tmpdir / "cjk_subset.ttf"
 
     print(f"[2/5] subsetting {src.name} (index {index}) -> {subset_path.name}")
     options = ftsubset.Options()
@@ -520,7 +517,7 @@ def run_build(src: Path, index: int, dict_path: Path, out_dir: Path,
         print("      ERROR: round-trip mismatch", file=sys.stderr)
         return 1
     header = out_dir / "CJK_Compressed.h"
-    write_header(blob, header, symbol="cjk", source_name=subset_path.name)
+    write_header(blob, header, symbol="cjk", source_name=src.name)
     print(f"      {header}: {header.stat().st_size} bytes")
     print(f"      cjk_compressed_size = {len(blob)}")
     print(f"      cjk_compressed_data[{len(blob)}]")
@@ -553,8 +550,8 @@ def main() -> int:
                     help="root of the upstream OptiScaler checkout, used to scan "
                          "OptiScaler/menu/*.cpp for characters already in the source")
     ap.add_argument("--source",
-                    help="source font (.ttf/.ttc); default: try tools_cn/msyh_cjk.ttf "
-                         r"then C:\Windows\Fonts\msyh.ttc")
+                    help="source font (.ttf/.ttc); default: the bundled "
+                         "tools_cn/noto_cjk.ttf subset")
     ap.add_argument("--index", type=int, default=0,
                     help="face index for a .ttc/.otc collection (default 0)")
     ap.add_argument("--dict", type=Path, default=DEFAULT_DICT,
@@ -582,7 +579,7 @@ def main() -> int:
             if args.repo:
                 out_dir = args.repo.resolve() / "OptiScaler" / "menu" / "font"
             elif args.ttf_out:
-                # Documented use case: refresh tools_cn/msyh_cjk.ttf only. The
+                # Documented use case: refresh tools_cn/noto_cjk.ttf only. The
                 # header still has to be produced, so build it somewhere
                 # disposable instead of demanding an otherwise pointless --out.
                 scratch_out = Path(tempfile.mkdtemp(prefix="cjkfont-out-"))

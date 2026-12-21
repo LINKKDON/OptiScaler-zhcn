@@ -748,11 +748,13 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
       3. keys containing "##" must keep the same "##<id>" suffix in the value
       4. the number of printf conversions must match the key
       5. the number of {} placeholders must match the key (std::format)
-    Advisory only: keys that differ from another key by case alone. dict_v10.json
-    intentionally contains 29 such pairs (upstream has both "ON"/"On" and
-    "OFF"/"Off" spellings and they are distinct strings in the C++ source), so
-    failing on them would reject a valid dictionary. Pass --strict-case-dup to
-    turn them into failures.
+      6. case-only duplicate keys whose translations differ (two spellings of
+         one upstream string must not end up saying different things)
+    Advisory only: case-only duplicate keys that share one translation.
+    dict_v10.json intentionally keeps such pairs (upstream has both "ON"/"On"
+    and "OFF"/"Off" spellings and they are distinct strings in the C++ source),
+    so failing on them would reject a valid dictionary. Pass --strict-case-dup
+    to turn them into failures as well.
     """
     if not dict_path.exists():
         print(f"ERROR: dictionary not found: {dict_path}", file=sys.stderr)
@@ -846,13 +848,28 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
     for k in data:
         folded.setdefault(k.casefold(), []).append(k)
     case_dups = [v for v in folded.values() if len(v) > 1]
-    if case_dups:
+    mixed = [g for g in case_dups if len({data[k] for k in g}) > 1]
+    same = [g for g in case_dups if len({data[k] for k in g}) == 1]
+    if mixed:
+        # Not advisory: the two spellings are both live upstream strings, so a
+        # different translation means the same label reads two ways depending
+        # on which call site drew it (or, worse, one of them was never updated
+        # when the other was reworded).
+        failures += 1
+        print(f"  FAIL case-only duplicate keys with different translations ({len(mixed)} groups):",
+              file=sys.stderr)
+        for grp in mixed[:10]:
+            print(f"        {grp}", file=sys.stderr)
+            for k in grp:
+                print(f"          {k!r} -> {data[k]!r}", file=sys.stderr)
+    if same:
         level = "FAIL" if strict_case_dup else "WARNING"
         stream = sys.stderr if strict_case_dup else sys.stdout
         if strict_case_dup:
             failures += 1
-        print(f"  {level} case-only duplicate keys ({len(case_dups)} groups)", file=stream)
-        for grp in case_dups[:10]:
+        print(f"  {level} case-only duplicate keys sharing one translation ({len(same)} groups)",
+              file=stream)
+        for grp in same[:10]:
             print(f"        {grp}", file=stream)
         if not strict_case_dup:
             print("        (expected: dict_v10.json keeps upstream's ON/On and OFF/Off "
@@ -1333,7 +1350,9 @@ def main() -> int:
     ap.add_argument("--check-dict", action="store_true",
                     help="only validate dict_v10.json, do not touch any source file")
     ap.add_argument("--strict-case-dup", action="store_true",
-                    help="with --check-dict: treat case-only duplicate keys as errors")
+                    help="with --check-dict: also fail on case-only duplicate keys "
+                         "that share one translation (groups whose translations "
+                         "differ already fail without this flag)")
     ap.add_argument("--verify", action="store_true",
                     help="only re-check that the checkout carries the localization "
                          "(no file is written); exits non-zero when the include, the "
@@ -1371,6 +1390,8 @@ def main() -> int:
         ap.error("--todo-json needs --drift-report")
     if args.report_only and not args.coverage:
         ap.error("--report-only needs --coverage")
+    if args.strict_case_dup and not args.check_dict:
+        ap.error("--strict-case-dup only applies with --check-dict")
 
     tools = args.tools.resolve()
     DICT_PATH = tools / "dict_v10.json"

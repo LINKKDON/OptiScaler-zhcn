@@ -49,9 +49,10 @@ GPL-3.0 全文
 ----------
 
   * OptiScaler —— GPL-3.0，https://github.com/optiscaler/OptiScaler
-  * 内嵌中文字体子集 —— 取自 Microsoft YaHei（微软雅黑），只保留菜单实际用到的码位
-    （`tools_cn/msyh_cjk.ttf`，随仓库提交，供离线构建使用）；Release 只把它内嵌进 DLL，
-    不单独分发原始字体。详见 README 的「字体许可」。
+  * 内嵌中文字体子集 —— 取自 Noto Sans SC Regular（SIL Open Font License 1.1，
+    © 2014-2021 Adobe），只保留菜单实际用到的码位（`tools_cn/noto_cjk.ttf`，随仓库提交，
+    供离线构建使用；许可证全文见 `tools_cn/OFL-NotoSansSC.txt`）；Release 只把它内嵌进
+    DLL，不单独分发原始字体。详见 README 的「字体许可」。
   * 字体子集化使用 fontTools —— MIT License，https://github.com/fonttools/fonttools
 
 本文件是 GPL-3.0 的说明与声明，不替代许可证全文。

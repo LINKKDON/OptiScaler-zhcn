@@ -116,7 +116,7 @@ git remote add origin https://github.com/LINKKDON/OptiScaler-zhcn.git
 git push -u origin main
 ```
 
-确认 `git status` 里**有** `tools_cn/msyh_cjk.ttf`（592 KB，**必须提交**——它是 `build_font.py` 三级 fallback 的第一级，CI runner 不保证带东亚字体），且**没有** `OptiScaler/`、`CJK_Compressed.h`、`src/`、`x64/`、`*.7z`。
+确认 `git status` 里**有** `tools_cn/noto_cjk.ttf`（约 326 KB，**必须提交**——它是 `build_font.py` 唯一的自动字体源，CI runner 不保证带东亚字体）和 `tools_cn/OFL-NotoSansSC.txt`，且**没有** `OptiScaler/`、`CJK_Compressed.h`、`src/`、`x64/`、`*.7z`。
 
 ### 2. 归档旧 fork
 
@@ -152,12 +152,12 @@ git push -u origin main
 
 在新仓库手动触发一次 `Build Chinese (Auto)`，确认：
 
-- [ ] `build_font.py` 找到字体源（`tools_cn/msyh_cjk.ttf` 或 `C:\Windows\Fonts\msyh.ttc`）
+- [ ] `build_font.py` 找到字体源（随仓库提交的 `tools_cn/noto_cjk.ttf`）
 - [ ] 覆盖校验 0 缺字（不应再出现那 49 个字的问题）
 - [ ] `localize.py` 输出 `Total keys translated` 非 0
 - [ ] `localize_ini.py --check` 通过
 - [ ] MSBuild 成功，`src/x64/Release/a/` 里有两个文件
-- [ ] `.7z` 里就是平铺的两个文件
+- [ ] `.7z` 里就是平铺的三个文件（`OptiScaler.dll`、`OptiScaler.ini`、`OFL-NotoSansSC.txt`）
 - [ ] Release notes 含 `upstream-sha`，附件含 `corresponding-source.zip`、`submodules.txt`
 - [ ] 再触发一次（`force` 不勾）—— 应被 skip 逻辑拦住，秒级结束
 
@@ -165,7 +165,7 @@ git push -u origin main
 
 ## 四、遗留问题
 
-- **字体许可**：内嵌子集来自 Microsoft YaHei，与 GPL-3.0 公开分发存在法律灰区（字体 name 表 nid=0 含 `© 2024 Microsoft Corporation`、nid=13 有用途限制、OS/2 `fsType = 0x0008` 允许可编辑嵌入）。建议后续换成思源黑体 / Noto Sans CJK（SIL OFL）彻底规避。当前策略是在 README 里明确声明；仓库只提交菜单用字的子集（`tools_cn/msyh_cjk.ttf`），不提交原始 `msyh.ttc`，Release 也只把它内嵌进 DLL 而不单独分发。
+- **字体许可（已解决）**：原先内嵌的是 Microsoft YaHei 子集，与 GPL-3.0 公开分发存在灰区。现已换成 **Noto Sans SC Regular（SIL OFL 1.1）** 的子集 `tools_cn/noto_cjk.ttf`，许可证全文随仓库提交在 `tools_cn/OFL-NotoSansSC.txt`，`fsType = 0x0000`，不再有分发限制。`build_font.py` 也不再回退到系统字体，只接受随仓库提交的子集或显式 `--source`。
 - **`dict_ini.json` 覆盖上游全部注释**：上游 `OptiScaler.ini` 有 902 条注释行、696 个唯一 key，字典已全部收录；上游若新增注释，未命中的行会原样保留英文，`--report` 可统计未命中数，`--lint-dict` 可反向检查字典里有没有已经过时的 key。
 - **`std::format` 动态拼接文案**：字典无法整串匹配，这部分永远翻不到。要彻底解决需要改上游代码引入 `tr()` 类接口，属于上游的事。
 - **版本号来源容错**：上游不同快照的 `resource.h` 位置/是否存在不一致，工作流找不到那四个宏时会退回用 `git describe` 派生的文件名并打 `::warning::`，不会卡死构建。

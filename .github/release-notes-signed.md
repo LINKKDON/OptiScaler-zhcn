@@ -1,10 +1,11 @@
 OptiScaler 简体中文汉化补丁（社区非官方，**已签名**版本）。
 
-本压缩包是一个**覆盖补丁**，不是完整安装包。解压后把里面的两个文件放进已经在使用的
-OptiScaler 安装目录（即上游官方包解压后的那个目录）覆盖同名文件即可：
+本压缩包是一个**覆盖补丁**，不是完整安装包。解压后把 `OptiScaler.dll` 和 `OptiScaler.ini`
+放进已经在使用的 OptiScaler 安装目录（即上游官方包解压后的那个目录）覆盖同名文件即可：
 
 * `OptiScaler.dll` —— 已注入中文菜单与内嵌 CJK 字体子集，并已用自签名证书签名
 * `OptiScaler.ini` —— 配置项与上游完全一致，只有注释被翻译成中文
+* `OFL-NotoSansSC.txt` —— 内嵌字体（Noto Sans SC）的许可证，留作存档即可，不需要复制到游戏目录
 
 覆盖前请先备份原文件。
 
@@ -76,9 +77,10 @@ upstream-version: {{UPSTREAM_DESCRIBE}}
 
 ## 字体 / Font
 
-内嵌的中文字体子集取自 Microsoft YaHei（微软雅黑），仅作为本汉化补丁的一部分随附分发，
-用于显示中文菜单；本仓库不分发字体文件本身。若你所在地区对该字体的随附分发有额外限制，
-请自行替换 `tools_cn/msyh_cjk.ttf` 后重新构建（推荐思源黑体 / Noto Sans CJK 等开源字体）。
+内嵌的中文字体子集取自 Noto Sans SC Regular（SIL Open Font License 1.1），仅作为本汉化
+补丁的一部分随附分发，用于显示中文菜单。许可证全文见包内的 `OFL-NotoSansSC.txt`，也可在
+<https://github.com/LINKKDON/OptiScaler-zhcn/blob/main/tools_cn/OFL-NotoSansSC.txt> 查看。
+如需替换，用别的 OFL 字体重新生成 `tools_cn/noto_cjk.ttf` 后构建即可。
 
 ## 已知限制
 
