@@ -167,6 +167,11 @@ def test_localize_edges() -> None:
                 'const char *u = "Light"; if (ImGui::Button( "Light" , size )) {}\n'
                 'const char *v = /* ImGui::Button( */ "Light";\n'
                 'if (ImGui::Button(\n    "Light", size)) {}\n'
+                "constexpr auto n = 1'000'000;\n"
+                'if (ImGui::Button("Light")) {}\n'
+                "constexpr auto h = 0xDE'AD;\n"
+                "const char q = u8'a';\n"
+                'if (ImGui::Button("Light")) {}\n'
                 'const char *w = "A" "B";\n',
                 encoding="utf-8",
                 newline="\n",
@@ -177,8 +182,36 @@ def test_localize_edges() -> None:
             assert 'const char *u = "浅色"; if (ImGui::Button( "轻" , size )) {}' in edge_text
             assert 'const char *v = /* ImGui::Button( */ "浅色";' in edge_text
             assert 'if (ImGui::Button(\n    "轻", size)) {}' in edge_text
+            assert "constexpr auto n = 1'000'000;\n" + 'if (ImGui::Button("轻")) {}' in edge_text
+            assert "const char q = u8'a';\n" + 'if (ImGui::Button("轻")) {}' in edge_text
             assert 'const char *w = "X" "";' in edge_text
-            assert edge_count == 6, f"expected 6 edge replacements, got {edge_count}: {edge_text!r}"
+            assert edge_count == 8, f"expected 8 edge replacements, got {edge_count}: {edge_text!r}"
+            # Stray apostrophe must stop at unescaped newline and not hide next line
+            assert localize._mask_code_literals("auto a = '\nImGui::Button(\"Light\");") == (
+                "auto a = '\nImGui::Button(\"     \");"
+            )
+            assert localize._is_digit_separator("1'000", 1)
+            assert localize._is_digit_separator("0xDE'AD", 4)
+            assert localize._is_digit_separator("0b10'10", 4)
+            assert localize._is_digit_separator(".5'0", 2)
+            assert localize._is_digit_separator("0x1p1'0", 5)
+            assert localize._is_digit_separator("0x1p+1'0", 6)
+            assert localize._is_digit_separator("1.5e-1'0", 6)
+            assert localize._is_digit_separator("0'77", 1)
+            assert localize._is_digit_separator("0'89.5", 1)
+            assert not localize._is_digit_separator("1'a", 1)
+            assert not localize._is_digit_separator("0b1'2", 3)
+            assert not localize._is_digit_separator("0x1p1'a", 5)
+            assert not localize._is_digit_separator("1a'2", 2)
+            assert not localize._is_digit_separator("1a2", 1)
+            assert not localize._is_digit_separator("0.'5", 2)
+            assert not localize._is_digit_separator("0'89", 1)
+            assert not localize._is_digit_separator("u8'a'", 2)
+            assert not localize._is_digit_separator("L'a'", 1)
+            assert not localize._is_digit_separator("if (c == '0')", 9)
+            # strip_noncode() must not treat a digit separator as a char literal start
+            stripped_sep = localize.strip_noncode("constexpr auto x = 1'000; // 'comment'\nImGui::Text(\"Dark\");")
+            assert "'comment'" not in stripped_sep and 'ImGui::Text("Dark");' in stripped_sep
             # Remove the synthetic chain entry before asserting second-pass idempotency
             # (pass 1 deliberately skipped re-matching "X" emitted by apply_units).
             del localize.DICT["X"]
@@ -228,6 +261,117 @@ def test_localize_edges() -> None:
             assert "NestedInsideDisabled" not in todo_text, f"nested disabled literal leaked into todo: {todo_data}"
             assert "NestedElseInsideDisabled" not in todo_text, f"nested else disabled literal leaked into todo: {todo_data}"
             assert "New external string" in todo_data, f"live untranslated literal missing from todo: {todo_data}"
+
+            # Coverage soft-drop & catastrophic floor (--soft-drop / --min-ratio)
+            base_high = Path(td) / "baseline_high.json"
+            cov_json = Path(td) / "cov.json"
+            base_high.write_text(
+                json.dumps({"upstream_sha": "0" * 40, "translated": 100, "total": 120,
+                            "recorded_at": "2026-12-28T00:00:00+00:00", "note": "t"}),
+                encoding="utf-8",
+            )
+            # Without --soft-drop: 1 vs 100 fails at default max_drop=20
+            assert localize.run_coverage(cov_menu, good_dict, base_high, cov_json, max_drop=20) == 1
+            # With --soft-drop and floor below actual (0.01 = 1): warns and passes
+            assert localize.run_coverage(
+                cov_menu, good_dict, base_high, cov_json, max_drop=20, soft_drop=True, min_ratio=0.01
+            ) == 0
+            cj = json.loads(cov_json.read_text(encoding="utf-8"))
+            assert cj["below_soft_budget"] is True and cj["catastrophic_drop"] is False
+            assert cj["min_ratio"] == 0.01 and cj["min_translated"] == 1
+            # With --soft-drop and floor above actual (0.70 = 70): hard fails
+            assert localize.run_coverage(
+                cov_menu, good_dict, base_high, cov_json, max_drop=20, soft_drop=True, min_ratio=0.70
+            ) == 1
+            cj2 = json.loads(cov_json.read_text(encoding="utf-8"))
+            assert cj2["catastrophic_drop"] is True and cj2["below_soft_budget"] is False
+            assert cj2["min_translated"] == 70 and cj2["ratio_to_baseline"] == 0.01
+
+            # Exact boundary & Decimal precision checks via temporary measure_coverage override
+            orig_measure = localize.measure_coverage
+            try:
+                def _fake_cov(val: int, tot: int = 120):
+                    return lambda _m, _d: {
+                        "translated": val, "total": tot,
+                        "percent": round(100.0 * val / tot, 1) if tot else 0.0,
+                        "dictionary_entries": 5, "files": 1, "whole_sentence_keys": 0,
+                    }
+                # Strict mode: -20 passes, -21 fails
+                localize.measure_coverage = _fake_cov(80)
+                assert localize.run_coverage(cov_menu, good_dict, base_high, cov_json, max_drop=20) == 0
+                localize.measure_coverage = _fake_cov(79)
+                assert localize.run_coverage(cov_menu, good_dict, base_high, cov_json, max_drop=20) == 1
+                # Exact Decimal ceiling: no 1e-12 epsilon bypass
+                localize.measure_coverage = _fake_cov(70)
+                assert localize.run_coverage(
+                    cov_menu, good_dict, base_high, cov_json, max_drop=20,
+                    soft_drop=True, min_ratio=0.7000000000005,
+                ) == 1
+                cj_prec = json.loads(cov_json.read_text(encoding="utf-8"))
+                assert cj_prec["min_translated"] == 71 and cj_prec["catastrophic_drop"] is True
+                assert cj_prec["below_soft_budget"] is False
+                localize.measure_coverage = _fake_cov(0)
+                assert localize.run_coverage(
+                    cov_menu, good_dict, base_high, cov_json, max_drop=20,
+                    soft_drop=True, min_ratio=1e-13,
+                ) == 1
+                cj_tiny = json.loads(cov_json.read_text(encoding="utf-8"))
+                assert cj_tiny["min_translated"] == 1 and cj_tiny["catastrophic_drop"] is True
+                # report_only overrides soft_drop and min_ratio
+                localize.measure_coverage = _fake_cov(1)
+                assert localize.run_coverage(
+                    cov_menu, good_dict, base_high, cov_json, max_drop=20,
+                    report_only=True, soft_drop=True, min_ratio=0.70,
+                ) == 0
+                cj_ro = json.loads(cov_json.read_text(encoding="utf-8"))
+                assert cj_ro["catastrophic_drop"] is False and cj_ro["below_soft_budget"] is False
+                # Real baseline 1554 with 0.70 floor => min_translated = 1088
+                base_real = Path(td) / "baseline_real.json"
+                base_real.write_text(
+                    json.dumps({"upstream_sha": "0" * 40, "translated": 1554, "total": 2010,
+                                "recorded_at": "2026-12-28T00:00:00+00:00", "note": "t"}),
+                    encoding="utf-8",
+                )
+                localize.measure_coverage = _fake_cov(1088, 2010)
+                assert localize.run_coverage(
+                    cov_menu, good_dict, base_real, cov_json, max_drop=20,
+                    soft_drop=True, min_ratio=0.70,
+                ) == 0
+                cj_1088 = json.loads(cov_json.read_text(encoding="utf-8"))
+                assert cj_1088["min_translated"] == 1088 and cj_1088["below_soft_budget"] is True
+                assert cj_1088["catastrophic_drop"] is False
+                assert abs(cj_1088["ratio_to_baseline"] - (1088 / 1554)) < 1e-12
+                localize.measure_coverage = _fake_cov(1087, 2010)
+                assert localize.run_coverage(
+                    cov_menu, good_dict, base_real, cov_json, max_drop=20,
+                    soft_drop=True, min_ratio=0.70,
+                ) == 1
+                cj_1087 = json.loads(cov_json.read_text(encoding="utf-8"))
+                assert cj_1087["min_translated"] == 1088 and cj_1087["catastrophic_drop"] is True
+                assert cj_1087["below_soft_budget"] is False
+                # Zero baseline => ratio_to_baseline is None (null in JSON)
+                base_zero = Path(td) / "baseline_zero.json"
+                base_zero.write_text(
+                    json.dumps({"upstream_sha": "0" * 40, "translated": 0, "total": 0,
+                                "recorded_at": "2026-12-28T00:00:00+00:00", "note": "t"}),
+                    encoding="utf-8",
+                )
+                localize.measure_coverage = _fake_cov(0, 0)
+                assert localize.run_coverage(
+                    cov_menu, good_dict, base_zero, cov_json, max_drop=20,
+                    soft_drop=True, min_ratio=0.70,
+                ) == 0
+                cj_zero = json.loads(cov_json.read_text(encoding="utf-8"))
+                assert cj_zero["ratio_to_baseline"] is None and cj_zero["min_translated"] is None
+                assert cj_zero["catastrophic_drop"] is False
+            finally:
+                localize.measure_coverage = orig_measure
+
+            # Ensure reusable workflow checks catastrophic_drop before below_soft_budget
+            wf_text = (TOOLS.parent / ".github" / "workflows" / "_build_zhcn_reusable.yml").read_text(encoding="utf-8")
+            cat_idx = wf_text.index("$c.catastrophic_drop")
+            soft_idx = wf_text.index("$c.below_soft_budget")
+            assert cat_idx < soft_idx, "workflow must report catastrophic_drop before below_soft_budget"
 
             # build_font.collect_chars() must load CONTEXT_OVERRIDES from tool's HERE/localize.py
             # even when --dict points to an unrelated directory.

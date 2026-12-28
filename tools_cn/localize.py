@@ -27,7 +27,9 @@ apply_units() pre-pass: without a whole-sentence key in the dictionary its
 output is byte-identical to the validated version.
 """
 import difflib
+from decimal import Decimal, ROUND_CEILING
 import json
+import math
 import os
 import re
 import shutil
@@ -168,6 +170,70 @@ def encode_c(s: str) -> str:
     return "".join(out)
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_DEC_DIGITS = frozenset("0123456789")
+_BIN_PREFIX_RE = re.compile(r"^0[bB][01](?:'?[01])*$")
+_HEX_PREFIX_RE = re.compile(
+    r"^0[xX](?:[0-9a-fA-F](?:'?[0-9a-fA-F])*(?:\.(?:[0-9a-fA-F](?:'?[0-9a-fA-F])*)?)?"
+    r"|\.[0-9a-fA-F](?:'?[0-9a-fA-F])*)$"
+)
+_HEX_EXP_PREFIX_RE = re.compile(
+    r"^0[xX](?:[0-9a-fA-F](?:'?[0-9a-fA-F])*(?:\.(?:[0-9a-fA-F](?:'?[0-9a-fA-F])*)?)?"
+    r"|\.[0-9a-fA-F](?:'?[0-9a-fA-F])*)[pP][+-]?[0-9](?:'?[0-9])*$"
+)
+_DEC_PREFIX_RE = re.compile(
+    r"^(?:[0-9](?:'?[0-9])*(?:\.(?:[0-9](?:'?[0-9])*)?)?|\.[0-9](?:'?[0-9])*)$"
+)
+_DEC_EXP_PREFIX_RE = re.compile(
+    r"^(?:[0-9](?:'?[0-9])*(?:\.(?:[0-9](?:'?[0-9])*)?)?|\.[0-9](?:'?[0-9])*)[eE][+-]?[0-9](?:'?[0-9])*$"
+)
+_OCT_PREFIX_RE = re.compile(r"^0(?:'?[0-7])*$")
+_DEC_FLOAT_TAIL_RE = re.compile(r"[0-9']*(?:\.|[eE])")
+
+
+def _is_digit_separator(text: str, pos: int) -> bool:
+    """Return True when text[pos] is a C++14/17/20 numeric digit separator."""
+    if pos <= 0 or pos + 1 >= len(text) or text[pos] != "'":
+        return False
+    nxt = text[pos + 1]
+    if text[pos - 1] not in _HEX_DIGITS or nxt not in _HEX_DIGITS:
+        return False
+    # Walk back to the start of the enclosing literal token so a UTF-8 char
+    # literal like u8'a' is not mistaken for a numeric digit separator.
+    k = pos
+    while k > 0:
+        prev = text[k - 1]
+        if prev in _HEX_DIGITS or prev in "'xXbBpP.":
+            k -= 1
+        elif prev in "+-" and k >= 2 and text[k - 2] in "eEpP":
+            k -= 1
+        else:
+            break
+    if k > 0 and (text[k - 1].isalpha() or text[k - 1] == "_"):
+        return False
+    prefix = text[k:pos]
+    if not prefix:
+        return False
+    if _BIN_PREFIX_RE.match(prefix):
+        return nxt in "01"
+    if _HEX_PREFIX_RE.match(prefix):
+        return nxt in _HEX_DIGITS
+    if _HEX_EXP_PREFIX_RE.match(prefix):
+        return nxt in _DEC_DIGITS
+    if _DEC_EXP_PREFIX_RE.match(prefix):
+        return nxt in _DEC_DIGITS
+    if _DEC_PREFIX_RE.match(prefix):
+        if nxt not in _DEC_DIGITS:
+            return False
+        # Leading-zero integer literals are octal unless a float tail follows.
+        if prefix.startswith("0") and not prefix.startswith("0.") and "." not in prefix:
+            if _OCT_PREFIX_RE.match(prefix) and nxt in "01234567":
+                return True
+            return bool(_DEC_FLOAT_TAIL_RE.match(text, pos + 1))
+        return True
+    return False
+
+
 def _mask_code_literals(code_text: str) -> str:
     """Replace string-literal interiors with spaces while keeping offsets intact."""
     out = list(code_text)
@@ -175,17 +241,25 @@ def _mask_code_literals(code_text: str) -> str:
     while i < n:
         c = code_text[i]
         if c == "'":
+            if _is_digit_separator(code_text, i):
+                i += 1
+                continue
             j = i + 1
             while j < n:
                 if code_text[j] == "\\":
                     j += 2; continue
+                if code_text[j] == "\n":
+                    break
                 if code_text[j] == "'":
                     break
                 j += 1
-            for k in range(i + 1, min(j, n)):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = min(j + 1, n)
+            if j < n and code_text[j] == "'":
+                for k in range(i + 1, j):
+                    if out[k] != "\n":
+                        out[k] = " "
+                i = j + 1
+            else:
+                i += 1
             continue
         if c == '"':
             j = i + 1
@@ -681,6 +755,11 @@ def strip_noncode(text: str, keep_line_comments: bool = False) -> str:
                     i = end + len(terminator)
                     line_start = False
                     continue
+
+        if c == "'" and _is_digit_separator(text, i):
+            i += 1
+            line_start = False
+            continue
 
         if c in ('"', "'"):
             j = i + 1
@@ -1211,15 +1290,20 @@ def measure_coverage(menu: Path, dict_path: Path) -> dict:
 
 
 def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
-                 max_drop: int, report_only: bool = False) -> int:
+                 max_drop: int, report_only: bool = False,
+                 soft_drop: bool = False,
+                 min_ratio: float | None = None) -> int:
     """Print one machine-readable coverage line and enforce the drop budget.
 
-    Exit codes: 0 = fine (possibly with a ::warning::), 1 = the drop budget was
-    exceeded, 2 = the baseline or dictionary could not be read.
+    Exit codes: 0 = fine (possibly with a ::warning::), 1 = the gate failed
+    (drop exceeded --max-drop without --soft-drop, or fell below --min-ratio),
+    2 = the baseline or dictionary could not be read.
     With report_only the numbers are printed and written the same way, but
     once they are measured nothing is judged and the exit code is 0 (builds
     of an older upstream tag sit below the master baseline by nature);
     an unreadable dictionary or baseline still exits 2.
+    With soft_drop a drop beyond --max-drop emits a ::warning:: instead of
+    failing; combine it with --min-ratio to keep a catastrophic-collapse floor.
     """
     try:
         data = measure_coverage(menu, dict_path)
@@ -1272,6 +1356,16 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
     baseline_percent = (round(100.0 * baseline / baseline_total, 1)
                         if baseline_total else 0.0)
     percent_delta = round(data["percent"] - baseline_percent, 1)
+    ratio_to_baseline = ((data["translated"] / baseline)
+                         if baseline > 0 else None)
+    min_translated = (
+        int((Decimal(baseline) * Decimal(str(min_ratio)))
+            .to_integral_value(rounding=ROUND_CEILING))
+        if (min_ratio is not None and baseline > 0) else None
+    )
+    catastrophic = (not report_only and min_translated is not None
+                    and data["translated"] < min_translated)
+    below_budget = (not report_only and delta < -max_drop)
 
     print(f"coverage: translated={data['translated']} total={data['total']} "
           f"percent={data['percent']} baseline={baseline} delta={delta} "
@@ -1302,7 +1396,13 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
                    baseline_total=baseline_total,
                    percent_delta=percent_delta,
                    upstream_sha=upstream_sha, max_drop=max_drop,
-                   report_only=report_only)
+                   report_only=report_only,
+                   soft_drop=soft_drop,
+                   min_ratio=min_ratio,
+                   min_translated=min_translated,
+                   ratio_to_baseline=ratio_to_baseline,
+                   below_soft_budget=bool(soft_drop and below_budget and not catastrophic),
+                   catastrophic_drop=catastrophic)
     if json_path is not None:
         out = Path(json_path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1315,7 +1415,27 @@ def run_coverage(menu: Path, dict_path: Path, baseline_path, json_path,
               f"{delta:+d} and percent_delta {percent_delta:+} are for reference "
               "only; nothing is gated")
         return 0
+    if catastrophic:
+        floor_pct = round(min_ratio * 100.0, 1)
+        actual_pct = round(ratio_to_baseline * 100.0, 1) if ratio_to_baseline is not None else 0.0
+        _error(f"translation coverage collapsed to {data['translated']}/{baseline} "
+               f"({actual_pct}% of baseline, below "
+               f"catastrophic floor {floor_pct}% = {min_translated} keys); "
+               f"check dictionary integrity, scanner rules, or major upstream "
+               f"restructuring.")
+        return 1
     if delta < -max_drop:
+        if soft_drop:
+            floor_note = ""
+            if min_ratio is not None and min_translated is not None:
+                floor_note = (f" (still above catastrophic floor "
+                              f"{round(min_ratio * 100.0, 1)}% = {min_translated})")
+            print(f"::warning::translation coverage dropped by {-delta} keys "
+                  f"(baseline {baseline}, actual {data['translated']}), "
+                  f"exceeding the {max_drop}-key advisory budget{floor_note}; "
+                  f"continuing because --soft-drop is enabled. Re-record "
+                  f"tools_cn/coverage-baseline.json or extend dict_v10.json.")
+            return 0
         _error(f"translation coverage dropped by {-delta} keys (baseline "
                f"{baseline}, actual {data['translated']}); upstream reworded the "
                f"UI. Re-record tools_cn/coverage-baseline.json or restore the "
@@ -1545,15 +1665,23 @@ def main() -> int:
                          "merge block or the font header is missing")
     ap.add_argument("--coverage", action="store_true",
                     help="only measure how much of the upstream menu the dictionary "
-                         "still covers (no file is written); exits non-zero when the "
-                         "coverage dropped by more than --max-drop keys")
+                         "still covers (no file is written); in strict mode "
+                         "(default), exits non-zero when coverage drops by more "
+                         "than --max-drop keys")
     ap.add_argument("--coverage-json", type=Path,
                     help="with --coverage: also write the numbers as JSON")
     ap.add_argument("--baseline", type=Path,
                     help="with --coverage: coverage-baseline.json to compare against")
     ap.add_argument("--max-drop", type=int, default=20,
                     help="with --coverage: how many keys may be lost before this "
-                         "becomes a hard failure (default: 20)")
+                         "fails (or warns when --soft-drop is set; default: 20)")
+    ap.add_argument("--soft-drop", action="store_true",
+                    help="with --coverage: warn instead of failing when delta "
+                         "drops below -max-drop; pair with --min-ratio to keep "
+                         "a catastrophic-collapse hard gate")
+    ap.add_argument("--min-ratio", type=float, default=None,
+                    help="with --coverage: fail when translated/baseline falls "
+                         "below this ratio in [0, 1] (catastrophic floor)")
     ap.add_argument("--report-only", action="store_true",
                     help="with --coverage: print and write the numbers without "
                          "judging them and exit 0 (builds of an older upstream "
@@ -1576,6 +1704,15 @@ def main() -> int:
         ap.error("--todo-json needs --drift-report")
     if args.report_only and not args.coverage:
         ap.error("--report-only needs --coverage")
+    if args.soft_drop and not args.coverage:
+        ap.error("--soft-drop needs --coverage")
+    if args.min_ratio is not None:
+        if not args.coverage:
+            ap.error("--min-ratio needs --coverage")
+        if not math.isfinite(args.min_ratio) or not (0.0 <= args.min_ratio <= 1.0):
+            ap.error("--min-ratio must be a finite number between 0 and 1")
+    if args.max_drop < 0:
+        ap.error("--max-drop must be non-negative")
     if args.strict_case_dup and not args.check_dict:
         ap.error("--strict-case-dup only applies with --check-dict")
 
@@ -1604,7 +1741,9 @@ def main() -> int:
         rc = 0
         if args.coverage:
             rc = run_coverage(MENU, DICT_PATH, args.baseline, args.coverage_json,
-                              args.max_drop, args.report_only)
+                              args.max_drop, args.report_only,
+                              soft_drop=args.soft_drop,
+                              min_ratio=args.min_ratio)
         if args.drift_report:
             # Advisory only: a broken report must never change the verdict.
             try:

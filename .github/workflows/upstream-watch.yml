@@ -95,7 +95,7 @@ jobs:
           }
           check layout "上游目录结构：OptiScaler.sln、OptiScaler.ini、OptiScaler/menu 都在" \
             test -f src/OptiScaler.sln -a -f src/OptiScaler.ini -a -d src/OptiScaler/menu
-          check coverage "覆盖率护栏（和构建用同一个基线、同一个阈值）" \
+          check coverage "覆盖率护栏（共用基线；每日检测严格执行 20 条阈值）" \
             python3 self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage \
               --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json \
               --drift-report dist/drift-report.md --todo-json dist/todo.json
@@ -106,17 +106,17 @@ jobs:
           check ini "OptiScaler.ini 注释翻译与 --check" \
             bash -c 'python3 self/tools_cn/localize_ini.py --ini src/OptiScaler.ini --dict self/tools_cn/dict_ini.json --out dist/OptiScaler.ini --report && python3 self/tools_cn/localize_ini.py --ini src/OptiScaler.ini --dict self/tools_cn/dict_ini.json --out dist/OptiScaler.ini --check'
 
-          # Losing translations within the builds' max_drop budget is only a
-          # warning there, but it is exactly what this watch exists for. The
-          # budget is read from coverage.json so this message cannot drift
-          # away from the number build_zhcn*.yml actually enforce.
+          # Nightly builds run with --soft-drop --min-ratio 0.70 so normal
+          # upstream rewording never breaks availability. Daily watch keeps the
+          # strict 20-key threshold (and still flags 1-20 key drops as
+          # coverage-drop) so the tracking issue stays up to date.
           translated=""
           if [ -f dist/coverage.json ]; then
             delta="$(python3 -c 'import json; print(json.load(open("dist/coverage.json"))["delta"])')"
             translated="$(python3 -c 'import json; print(json.load(open("dist/coverage.json"))["translated"])')"
             max_drop="$(python3 -c 'import json; print(json.load(open("dist/coverage.json")).get("max_drop", 20))')"
             if [ "$delta" -lt 0 ] && [[ "$problems" != *coverage,* ]]; then
-              rows+="| \`coverage-drop\` | **注意** | translated 比基线少 $(( -delta )) 条，还在构建的 $max_drop 条预算内 |"$'\n'
+              rows+="| \`coverage-drop\` | **注意** | translated 比基线少 $(( -delta )) 条，还在每日检测的 $max_drop 条阈值内 |"$'\n'
               problems+="coverage-drop,"
             fi
           fi

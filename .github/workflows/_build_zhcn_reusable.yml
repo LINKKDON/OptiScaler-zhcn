@@ -212,6 +212,13 @@ jobs:
             $gate = @('--report-only')
             Write-Host "upstream_ref $($env:UPSTREAM_REF): coverage is reported, not gated (the baseline tracks master)"
           }
+          else {
+            # Decouple nightly build availability from normal upstream UI rewording:
+            # upstream-watch.yml enforces the strict 20-key alert via an issue, while
+            # builds warn on drift and only hard-fail on catastrophic collapse (<70%).
+            $gate = @('--soft-drop', '--min-ratio', '0.70')
+            Write-Host "upstream master build: coverage drift warns (--soft-drop); catastrophic floor is 70% of baseline (--min-ratio 0.70)"
+          }
           python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json --drift-report dist/drift-report.md --todo-json dist/todo.json @gate
           $code = $LASTEXITCODE
 
@@ -235,7 +242,7 @@ jobs:
               ("| 覆盖率变化 percent delta | {0} 个百分点 |" -f $psign),
               ("| 基线记录的上游 commit | {0} |" -f $c.upstream_sha),
               '',
-              '基线文件是「不许静默倒退」的锚，不是「必须持平」的锁：上游删词导致 translated 变小属正常，人工确认后主动更新 `tools_cn/coverage-baseline.json` 即可。'
+              '常规构建已与上游正常改词解耦：掉超过告警阈值仅发警告并继续出包（未跟进文案暂以英文显示），仅跌破灾难熔断线才阻断；精细 20 条漂移告警由 `upstream-watch.yml` 维护。'
             )
             if ($c.report_only) {
               $note = ('> 本次构建的是上游 `{0}`。基线按 master 记录，下面的基线和 delta 只是对照 master 的参考值，不作拦截。' -f $env:UPSTREAM_REF)
@@ -243,7 +250,18 @@ jobs:
             }
             $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
             $maxDrop = [int]$c.max_drop
-            if (-not $c.report_only -and $pdelta -lt -5.0 -and $delta -ge -$maxDrop) {
+            if (-not $c.report_only -and $c.catastrophic_drop) {
+              $floorTxt = if ($null -ne $c.min_ratio) { "{0:0.#}%" -f ([double]$c.min_ratio * 100.0) } else { "未设置" }
+              $minTxt = if ($null -ne $c.min_translated) { [string]([int]$c.min_translated) } else { "未设置" }
+              '> 错误：translated 跌至 {0}/{1}（低于灾难熔断线 {2} = {3} 条），本次构建已阻断。请检查字典完整性、扫描规则或上游大规模重构。' -f $c.translated, $c.baseline, $floorTxt, $minTxt |
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            }
+            elseif (-not $c.report_only -and $c.below_soft_budget) {
+              $floorTxt = if ($null -ne $c.min_ratio) { "{0:0.#}%" -f ([double]$c.min_ratio * 100.0) } else { "未设置" }
+              '> 注意：translated 比基线少 {0} 条（超过 {1} 条告警阈值），但仍在灾难熔断线（{2}）之上；本次构建继续发布，未跟进文案将暂以英文显示。请跟进 `upstream-drift` Issue 或下载 `todo.json` 补译。' -f (-$delta), $maxDrop, $floorTxt |
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            }
+            elseif (-not $c.report_only -and $pdelta -lt -5.0 -and $delta -ge -$maxDrop) {
               $added = [int]$c.total - [int]$c.baseline_total
               '> 注意：覆盖率从 {0}% 降到 {1}%（上游新增 {2} 条未翻译字面量）。' -f $c.baseline_percent, $c.percent, $added |
                 Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
@@ -753,8 +771,18 @@ jobs:
             $delta = [int]$c.delta
             $sign = if ($delta -gt 0) { "+$delta" } else { "$delta" }
             $env:MAX_DROP = [string]([int]$c.max_drop)
+            $env:MIN_RATIO = if ($null -ne $c.min_ratio) {
+              "{0:0.#}%" -f ([double]$c.min_ratio * 100.0)
+            }
+            else {
+              "70%"
+            }
             if ($c.report_only) {
               $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%）；对照 master 基线 {3}（{4}），仅供参考" -f `
+                $c.translated, $c.total, $c.percent, $c.baseline, $sign)
+            }
+            elseif ($c.below_soft_budget) {
+              $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%），基线 {3}（{4}；已超告警阈值，未跟进文案暂以英文显示）" -f `
                 $c.translated, $c.total, $c.percent, $c.baseline, $sign)
             }
             else {
@@ -764,6 +792,7 @@ jobs:
           }
           else {
             $env:MAX_DROP = "20"
+            $env:MIN_RATIO = "70%"
             $env:COVERAGE = "覆盖率数据缺失（dist/coverage.json 未生成），见构建日志"
           }
           $template = if ($env:IS_SIGNED -eq "true") {
@@ -773,7 +802,7 @@ jobs:
             "self/.github/release-notes-auto.md"
           }
           python self/tools_cn/render_notes.py --template $template --out dist/notes.md `
-            --require UPSTREAM_SHA UPSTREAM_DESCRIBE BUILD_DATE ARCHIVE BUILD_TARGET_NOTICE COVERAGE MAX_DROP
+            --require UPSTREAM_SHA UPSTREAM_DESCRIBE BUILD_DATE ARCHIVE BUILD_TARGET_NOTICE COVERAGE MAX_DROP MIN_RATIO
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload the build artifacts
