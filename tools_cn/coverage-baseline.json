@@ -1,7 +1,7 @@
 {
-  "upstream_sha": "08d1e649d61a0445cf79b5b8ccb8b01b51961ea9",
-  "recorded_at": "2026-12-21T07:20:00+00:00",
-  "translated": 1535,
-  "total": 1975,
-  "note": "Anchor against silent coverage loss, not a lock on parity. Re-record this file (new upstream_sha, new numbers) whenever a coverage drop is reviewed and accepted, and say why in the commit message. Measured with: python tools_cn/localize.py --repo <upstream master checkout> --tools tools_cn --coverage. Re-recorded on 2026-12-21 at upstream 08d1e649 (previous baseline 1362/1975 recorded the same day, before the translation backlog was worked off): 131 new upstream strings were translated (Ray Reconstruction, FG Overlap, Flip Meter, Reprojection camera, theme/overlay, present mode, status page, presets), a wrongly translated filesystem path component (\u201cFonts\u201d, a directory under %WINDIR%) was removed, five user-visible strings that had been missed were added, and four wordings were corrected. The upstream checkout did not change, so only the anchor moves: with the old 1362 the gate would have tolerated silently losing ~150 real translations. Measured translated=1535 total=1975 percent=77.7."
+  "upstream_sha": "43c528c957292d11cd75823d5cf02ab256f4ae09",
+  "recorded_at": "2026-12-28T01:24:00+00:00",
+  "translated": 1566,
+  "total": 2010,
+  "note": "Anchor against silent coverage loss, not a lock on parity. Re-record this file (new upstream_sha, new numbers) whenever a coverage drop is reviewed and accepted, and say why in the commit message. Measured with: python tools_cn/localize.py --repo <upstream master checkout> --tools tools_cn --coverage. Re-recorded on 2026-12-28 at upstream 43c528c9 (identical menu/INI tree to 7e008081): translated 44 new/reworded upstream menu strings (multi-upscaler info, fullscreen menu detection, vkd3d-proton and AMD driver pacing/flip-metering messages, OptiSharpen 3-model tooltip and texture boost, limiter preset controls, and updated output downscaler descriptions). Phrased two tooltips to stay within the bundled 1011-glyph Noto Sans SC subset (kept 'moire' in English and used '在锐化之上'). Measured translated=1566 total=2010 percent=77.9."
 }

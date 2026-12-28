@@ -22,7 +22,7 @@
 
 ## 汉化范围与已知限制
 
-- **菜单**：翻译 `OptiScaler/menu/*.cpp` 的 UI 字面量，当前覆盖率 **77.7%**（1535 / 1975，上游 master `08d1e64`；门禁基线 1535，见 `tools_cn/coverage-baseline.json`）。没跟上的显示英文。
+- **菜单**：翻译 `OptiScaler/menu/*.cpp` 的 UI 字面量，当前覆盖率 **77.9%**（1566 / 2010，上游 master `43c528c`；门禁基线 1566，见 `tools_cn/coverage-baseline.json`）。没跟上的显示英文。
 - **运行时填入的内容**（`{}` / `%s` 处的后端名等）和用 `+` 拼接的串只能逐段翻译或保留英文。
 - **ini 只译注释**，key、`[Section]`、取值不动。
 - overlay 提示、后端日志不翻译；overlay 被换了字体时中文会显示方块。
