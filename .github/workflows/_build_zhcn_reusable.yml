@@ -1,0 +1,968 @@
+name: Build Chinese (Reusable)
+
+# Shared thin-repo build workflow called by build_zhcn.yml (unsigned) and
+# build_zhcn_signed.yml (self-signed). Keeping both builds in one definition
+# prevents step/env drift between the two paths.
+
+on:
+  workflow_call:
+    inputs:
+      signed:
+        description: 'Sign OptiScaler.dll with an ephemeral self-signed code signing certificate'
+        type: boolean
+        required: false
+        default: false
+      force:
+        description: 'Rebuild even if this upstream commit was already released'
+        type: boolean
+        required: false
+        default: false
+      upstream_ref:
+        description: 'Upstream tag or branch to build (empty means master)'
+        type: string
+        required: false
+        default: ''
+      workflow_label:
+        description: 'Human-readable workflow name used for the failure-tracking issue title'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  # A failed master build opens (or refreshes) its tracking issue.
+  issues: write
+
+env:
+  SOLUTION_FILE_PATH: src/OptiScaler.sln
+  BUILD_CONFIGURATION: Release
+  UPSTREAM_REPOSITORY: optiscaler/OptiScaler
+  # Empty input means "master", i.e. the latest nightly.
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+  # Self-contained signing subject (used only when inputs.signed == true).
+  # A throwaway code signing certificate is created inside the job, used from
+  # Cert:\CurrentUser\My, and removed in finally. Windows reports "unknown
+  # publisher" because nothing chains to a trusted root -- that is the expected
+  # outcome of a self-signed certificate, not a build failure.
+  SIGNING_SUBJECT: CN=OptiScaler-zhcn (community build)
+
+jobs:
+  build:
+    name: ${{ inputs.signed && 'Build, sign and publish' || 'Build and publish' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    # Set GH_TOKEN once at job level so every gh call is authenticated.
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      IS_SIGNED: ${{ inputs.signed }}
+      ISSUE_WORKFLOW_NAME: ${{ inputs.workflow_label || github.workflow }}
+
+    steps:
+      - name: Checkout this repository (tooling)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: self
+          fetch-depth: 1
+
+      # Fail fast on a ref that does not exist upstream, before the 1.49 GB
+      # checkout runs. `actions/checkout` reports an unknown ref only as
+      # `fatal: couldn't find remote ref <ref>` buried in its own log, and the
+      # most likely bad input is a resource.h macro version such as
+      # `v10.0.0-pre1` (not a tag).
+      - name: Validate the requested upstream ref
+        if: inputs.upstream_ref != ''
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ inputs.upstream_ref }}
+          UPSTREAM_REPOSITORY: ${{ env.UPSTREAM_REPOSITORY }}
+        run: |
+          $sha = gh api "repos/$env:UPSTREAM_REPOSITORY/commits/$env:TARGET" --jq '.sha' 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::upstream ref '$env:TARGET' does not exist in $env:UPSTREAM_REPOSITORY."
+            Write-Host "::error::'v10.0.0-pre1' style values are resource.h macro versions on master, not tags. Leave the input empty to build the latest nightly, or pass a real tag such as v0.9.4."
+            exit 1
+          }
+          Write-Host "requested upstream ref $env:TARGET resolves to $sha"
+
+      # No actions/cache here on purpose: actions/checkout's
+      # prepareExistingDirectory() drops restored modules/ without .git/config.
+      - name: Checkout upstream sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: src
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Resolve upstream revision
+        id: upstream
+        shell: pwsh
+        env:
+          UPSTREAM_REF: ${{ env.UPSTREAM_REF }}
+        run: |
+          $sha = (git -C src rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) {
+            Write-Host "::error::could not resolve the upstream commit"
+            exit 1
+          }
+          $describe = (git -C src describe --tags --always).Trim()
+          if ([string]::IsNullOrWhiteSpace($describe)) { $describe = "unknown" }
+          if ($env:UPSTREAM_REF -and $env:UPSTREAM_REF -ne "master") {
+            $describe = $env:UPSTREAM_REF
+          }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "describe=$describe" >> $env:GITHUB_OUTPUT
+          Write-Host "upstream sha      : $sha"
+          Write-Host "upstream describe : $describe"
+
+      - name: Skip when this upstream commit is already released
+        id: check
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          FORCE: ${{ inputs.force }}
+          IS_SIGNED: ${{ inputs.signed }}
+        run: |
+          $skip = "false"
+          if ($env:FORCE -eq "true") {
+            Write-Host "force was requested, building anyway"
+          }
+          else {
+            $marker = "upstream-sha: $env:UPSTREAM_SHA"
+            $found = ""
+            # Paginate across all releases so older commits do not fall off the
+            # first page after a month of daily builds. Note: --slurp cannot be
+            # combined with --jq in gh CLI, so flatten the pages in PowerShell.
+            $rawLines = gh api --paginate --slurp "repos/$env:GH_REPO/releases?per_page=100" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::could not list releases: $($rawLines | Out-String)"
+              exit 1
+            }
+            $raw = ($rawLines | Out-String).Trim()
+            $parsed = if ([string]::IsNullOrWhiteSpace($raw)) { @() } else { @($raw | ConvertFrom-Json) }
+            $releases = @()
+            foreach ($entry in $parsed) {
+              if ($null -eq $entry) { continue }
+              if ($entry -is [System.Array]) { $releases += @($entry) } else { $releases += $entry }
+            }
+            # Keep the tag prefix specific so signed and unsigned builds never
+            # cause each other to skip the same upstream commit.
+            $prefix = if ($env:IS_SIGNED -eq "true") { "zh-cn-signed-*" } else { "zh-cn-OptiScaler_*" }
+            foreach ($rel in $releases) {
+              if ($rel.draft -eq $true) { continue }
+              if ($null -ne $rel.body -and $rel.body -like "*$marker*" -and $rel.tag_name -like $prefix) {
+                $found = $rel.tag_name
+                break
+              }
+            }
+            if ($found) {
+              $skip = "true"
+              Write-Host "upstream $env:UPSTREAM_SHA is already published as $found"
+              $summary = @(
+                "## Skipped: upstream unchanged",
+                "",
+                "Upstream commit $env:UPSTREAM_SHA is already published in release $found.",
+                "",
+                "Nothing was rebuilt. Re-run this workflow with **force** enabled to rebuild anyway."
+              )
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
+            }
+            else {
+              $kind = if ($env:IS_SIGNED -eq "true") { "signed release" } else { "release" }
+              Write-Host "no $kind yet for upstream $env:UPSTREAM_SHA"
+            }
+          }
+          $global:LASTEXITCODE = 0
+          "skip=$skip" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install font tooling
+        if: steps.check.outputs.skip != 'true'
+        run: python -m pip install --disable-pip-version-check fonttools
+
+      - name: Generate the embedded CJK font header
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          python self/tools_cn/build_font.py --out src/OptiScaler/menu/font --dict self/tools_cn/dict_v10.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Report the translation coverage
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          # localize.py --coverage warns when the baseline was recorded against
+          # a different upstream commit than the one checked out here.
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          # Runs BEFORE the injection on purpose. --coverage compares the
+          # dictionary against the pristine upstream sources.
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $gate = @()
+          if ($env:UPSTREAM_REF -and $env:UPSTREAM_REF -ne "master") {
+            $gate = @('--report-only')
+            Write-Host "upstream_ref $($env:UPSTREAM_REF): coverage is reported, not gated (the baseline tracks master)"
+          }
+          python self/tools_cn/localize.py --repo src --tools self/tools_cn --coverage --coverage-json dist/coverage.json --baseline self/tools_cn/coverage-baseline.json --drift-report dist/drift-report.md --todo-json dist/todo.json @gate
+          $code = $LASTEXITCODE
+
+          if (Test-Path dist/coverage.json) {
+            $c = Get-Content -Raw dist/coverage.json | ConvertFrom-Json
+            $delta = [int]$c.delta
+            $sign = if ($delta -gt 0) { "+$delta" } else { "$delta" }
+            $pdelta = [double]$c.percent_delta
+            $psign = if ($pdelta -gt 0) { "+$pdelta" } else { "$pdelta" }
+            $lines = @(
+              '### 汉化覆盖率 / translation coverage',
+              '',
+              '| 指标 | 值 |',
+              '| --- | --- |',
+              ("| 已翻译 translated | {0} |" -f $c.translated),
+              ("| 上游可译字面量 total | {0} |" -f $c.total),
+              ("| 覆盖率 percent | {0}% |" -f $c.percent),
+              ("| 基线 baseline | {0} |" -f $c.baseline),
+              ("| 相对基线 delta | {0} |" -f $sign),
+              ("| 基线覆盖率 baseline percent | {0}% |" -f $c.baseline_percent),
+              ("| 覆盖率变化 percent delta | {0} 个百分点 |" -f $psign),
+              ("| 基线记录的上游 commit | {0} |" -f $c.upstream_sha),
+              '',
+              '基线文件是「不许静默倒退」的锚，不是「必须持平」的锁：上游删词导致 translated 变小属正常，人工确认后主动更新 `tools_cn/coverage-baseline.json` 即可。'
+            )
+            if ($c.report_only) {
+              $note = ('> 本次构建的是上游 `{0}`。基线按 master 记录，下面的基线和 delta 只是对照 master 的参考值，不作拦截。' -f $env:UPSTREAM_REF)
+              $lines = @($lines[0], '', $note) + $lines[1..($lines.Count - 1)]
+            }
+            $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            $maxDrop = [int]$c.max_drop
+            if (-not $c.report_only -and $pdelta -lt -5.0 -and $delta -ge -$maxDrop) {
+              $added = [int]$c.total - [int]$c.baseline_total
+              '> 注意：覆盖率从 {0}% 降到 {1}%（上游新增 {2} 条未翻译字面量）。' -f $c.baseline_percent, $c.percent, $added |
+                Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            }
+          }
+          else {
+            '### 汉化覆盖率 / translation coverage' | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            '覆盖率测量没有产出 dist/coverage.json，见上一步日志。' | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+          if (Test-Path dist/drift-report.md) {
+            Get-Content -Raw -Encoding utf8 dist/drift-report.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+          if ($code -ne 0) { exit $code }
+
+      - name: Inject the Chinese translations and the font merge block
+        if: steps.check.outputs.skip != 'true'
+        run: >-
+          python self/tools_cn/localize.py
+          --repo src
+          --tools self/tools_cn
+          --manifest dist/injected-strings.json
+
+      - name: Localize the OptiScaler.ini comments
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $origIni = Join-Path $env:RUNNER_TEMP "OptiScaler.ini.upstream"
+          $outIni = Join-Path $env:RUNNER_TEMP "OptiScaler.ini.zhcn"
+          Copy-Item -LiteralPath "src/OptiScaler.ini" -Destination $origIni -Force
+          python self/tools_cn/localize_ini.py --ini $origIni --dict self/tools_cn/dict_ini.json --out $outIni --report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python self/tools_cn/localize_ini.py --ini $origIni --dict self/tools_cn/dict_ini.json --out $outIni --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item -LiteralPath $outIni -Destination "src/OptiScaler.ini" -Force
+          Remove-Item -LiteralPath $origIni -Force -ErrorAction SilentlyContinue
+
+      - name: Add MSBuild to PATH
+        if: steps.check.outputs.skip != 'true'
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+
+      - name: Compile
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          # Upstream's vcxproj has no /utf-8; CL is prepended by MSBuild so the
+          # injected UTF-8 Chinese strings are decoded cleanly.
+          $env:CL = "/utf-8"
+          Write-Host "CL=$env:CL"
+          msbuild $env:SOLUTION_FILE_PATH /m /p:Configuration=$env:BUILD_CONFIGURATION /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the build output
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ok = $true
+          foreach ($f in @("src/x64/Release/a/OptiScaler.dll", "src/x64/Release/a/OptiScaler.ini")) {
+            if (Test-Path $f) {
+              Write-Host ("{0}  {1} bytes" -f $f, (Get-Item $f).Length)
+            }
+            else {
+              Write-Host "::error::missing build output $f"
+              $ok = $false
+            }
+          }
+          if (-not $ok) {
+            Get-ChildItem -Path src/x64 -Recurse -File -ErrorAction SilentlyContinue |
+              Select-Object -First 40 FullName | Format-Table -AutoSize | Out-String | Write-Host
+            exit 1
+          }
+
+          python self/tools_cn/localize.py --repo src --tools self/tools_cn --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python self/tools_cn/verify_binary.py --dll src/x64/Release/a/OptiScaler.dll `
+            --expect-from dist/injected-strings.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # ------------------------------------------------------------------
+      # Optional self-signed code signing (inputs.signed == true)
+      #
+      # Signs directly from Cert:\CurrentUser\My using /sha1 so no private key
+      # is ever exported to a PFX file or passed as a plaintext step output.
+      # The temporary certificate is always removed from the store in finally.
+      # ------------------------------------------------------------------
+      - name: Self-sign and verify OptiScaler.dll
+        if: steps.check.outputs.skip != 'true' && inputs.signed
+        shell: pwsh
+        env:
+          SUBJECT: ${{ env.SIGNING_SUBJECT }}
+        run: |
+          $thumbprint = $null
+          try {
+            $cert = New-SelfSignedCertificate `
+              -Type CodeSigningCert `
+              -Subject $env:SUBJECT `
+              -KeyUsage DigitalSignature `
+              -KeyExportPolicy NonExportable `
+              -CertStoreLocation "Cert:\CurrentUser\My" `
+              -NotAfter (Get-Date).AddYears(2) `
+              -HashAlgorithm SHA256
+            if ($null -eq $cert) {
+              Write-Host "::error::New-SelfSignedCertificate returned nothing"
+              exit 1
+            }
+            $thumbprint = $cert.Thumbprint
+            Write-Host "certificate thumbprint: $thumbprint"
+            Write-Host "certificate subject   : $($cert.Subject)"
+            Write-Host "certificate expires   : $($cert.NotAfter.ToUniversalTime().ToString('yyyy-MM-dd'))"
+
+            $candidates = @(Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+              -Filter "signtool.exe" -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -match '\\x64$' } |
+              Sort-Object -Property FullName -Descending)
+            if ($candidates.Count -eq 0) {
+              Write-Host "::error::signtool.exe not found under ${env:ProgramFiles(x86)}\Windows Kits\10\bin; cannot sign"
+              exit 1
+            }
+            $signtool = $candidates[0].FullName
+            Write-Host "signtool: $signtool"
+
+            $dll = "src/x64/Release/a/OptiScaler.dll"
+            if (-not (Test-Path $dll)) {
+              Write-Host "::error::$dll is missing; nothing to sign"
+              exit 1
+            }
+
+            & $signtool sign /fd sha256 /sha1 $thumbprint /s My /v $dll
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::signtool sign failed with exit code $LASTEXITCODE"
+              exit 1
+            }
+
+            $sig = Get-AuthenticodeSignature $dll
+            Write-Host "signature status: $($sig.Status)"
+            Write-Host "signature message: $($sig.StatusMessage)"
+            Write-Host "signer          : $($sig.SignerCertificate.Subject)"
+            if ("$($sig.Status)" -eq "NotSigned" -or $null -eq $sig.SignerCertificate) {
+              Write-Host "::error::the packaged dll would be unsigned, aborting"
+              exit 1
+            }
+            if ($sig.SignerCertificate.Thumbprint -ne $thumbprint) {
+              Write-Host "::error::signer thumbprint $($sig.SignerCertificate.Thumbprint) does not match temporary certificate $thumbprint, aborting"
+              exit 1
+            }
+            if ("$($sig.Status)" -in @("HashMismatch", "NotSupported")) {
+              Write-Host "::error::signature status $($sig.Status) means the file was modified after signing or the algorithm is unsupported, aborting"
+              exit 1
+            }
+            if ("$($sig.Status)" -notin @("Valid", "UnknownError", "NotTrusted")) {
+              Write-Host "::warning::unexpected signature status $($sig.Status); relying on the structural check below"
+            }
+
+            python self/tools_cn/verify_signature.py --pe $dll --expect-subject "$env:SUBJECT"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::the dll carries no authenticode signature from our certificate, aborting"
+              exit 1
+            }
+            Write-Host ("signed OptiScaler.dll  {0} bytes" -f (Get-Item $dll).Length)
+          }
+          finally {
+            if ($thumbprint) {
+              $certPath = "Cert:\CurrentUser\My\$thumbprint"
+              if (Test-Path -LiteralPath $certPath) {
+                Remove-Item -LiteralPath $certPath -DeleteKey -Confirm:$false -ErrorAction Stop
+                Write-Host "removed temporary signing certificate and private key $thumbprint"
+              }
+            }
+          }
+
+      - name: Derive the version and the asset names
+        id: version
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          UPSTREAM_DESCRIBE: ${{ steps.upstream.outputs.describe }}
+          UPSTREAM_REF: ${{ env.UPSTREAM_REF }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          $defines = @{}
+          $names = @("VER_MAJOR_VERSION", "VER_MINOR_VERSION", "VER_HOTFIX_VERSION", "VER_BUILD_NUMBER")
+          $candidates = @(
+            "src/OptiScaler/resource.h",
+            "src/OptiScaler/version.h",
+            "src/OptiScaler/OptiScaler.h",
+            "src/OptiScaler/menu/menu_common.h"
+          )
+          foreach ($c in $candidates) {
+            if ($defines.Count -eq $names.Count) { break }
+            if (-not (Test-Path -LiteralPath $c)) { continue }
+            $text = Get-Content -LiteralPath $c -Raw
+            if ([string]::IsNullOrEmpty($text)) { continue }
+            foreach ($n in $names) {
+              if (-not $defines.ContainsKey($n)) {
+                $m = [regex]::Match($text, "#define\s+$n\s+(\d+)")
+                if ($m.Success) {
+                  $defines[$n] = $m.Groups[1].Value
+                  Write-Host "  $n = $($m.Groups[1].Value)  ($c)"
+                }
+              }
+            }
+          }
+
+          if ($env:UPSTREAM_REF -and $env:UPSTREAM_REF -ne "master") {
+            $rawTag = $env:UPSTREAM_REF -replace '^v', ''
+            $safeTag = ($rawTag -replace '[^0-9A-Za-z._-]', '-').Trim('.-')
+            if ([string]::IsNullOrWhiteSpace($safeTag)) { $safeTag = "ref" }
+            if ($safeTag -ne $rawTag) {
+              $shortSha = $env:UPSTREAM_SHA.Substring(0, [Math]::Min(7, $env:UPSTREAM_SHA.Length))
+              $safeTag = "$safeTag-$shortSha"
+            }
+            $version = "v$safeTag"
+            Write-Host "version taken from the requested upstream ref $env:UPSTREAM_REF"
+          }
+          elseif ($defines.Count -eq $names.Count) {
+            $version = "v$($defines['VER_MAJOR_VERSION']).$($defines['VER_MINOR_VERSION']).$($defines['VER_HOTFIX_VERSION'])-pre$($defines['VER_BUILD_NUMBER'])"
+            Write-Host "version taken from the source macros"
+          }
+          else {
+            $missing = ($names | Where-Object { -not $defines.ContainsKey($_) }) -join ", "
+            Write-Host "::warning::version macros not found ($missing), falling back to git describe"
+            $safe = ($env:UPSTREAM_DESCRIBE -replace '[^0-9A-Za-z._-]', '_')
+            $safe = $safe -replace '^v', ''
+            if ([string]::IsNullOrWhiteSpace($safe)) { $safe = "unknown" }
+            $version = "v$safe"
+          }
+
+          $date = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+          $filename = "OptiScaler_${version}_$date"
+          "version=$version"   >> $env:GITHUB_OUTPUT
+          "date=$date"         >> $env:GITHUB_OUTPUT
+          "filename=$filename" >> $env:GITHUB_OUTPUT
+          "archive=OptiScaler-zhcn_${version}_$date.7z" >> $env:GITHUB_OUTPUT
+          Write-Host "version  : $version"
+          Write-Host "filename : $filename"
+
+      - name: Package OptiScaler.dll, OptiScaler.ini and the font licence
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ steps.version.outputs.archive }}
+        run: |
+          $staging = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item "src/x64/Release/a/OptiScaler.dll" $staging -Force
+          Copy-Item "src/x64/Release/a/OptiScaler.ini" $staging -Force
+          # SIL OFL 1.1 section 2 wants the copyright notice and licence text to
+          # travel with every copy of the font.
+          Copy-Item "self/tools_cn/OFL-NotoSansSC.txt" $staging -Force
+          $archive = Join-Path (Resolve-Path "dist").Path $env:ARCHIVE
+          Push-Location $staging
+          try {
+            7z a -t7z -mx=9 "$archive" OptiScaler.dll OptiScaler.ini OFL-NotoSansSC.txt
+            if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+          }
+          finally { Pop-Location }
+          Write-Host "archive contents:"
+          7z l "$archive"
+
+          # Write SHA256SUMS.txt (LF, lowercase hex) for both the archive and
+          # the unpacked OptiScaler.dll so users can verify either one.
+          $archiveHash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $dllHash = (Get-FileHash -Path "src/x64/Release/a/OptiScaler.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(
+            "$archiveHash  $env:ARCHIVE",
+            "$dllHash  OptiScaler.dll"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"), "$sums`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "SHA256SUMS.txt:"
+          Write-Host $sums
+
+      - name: Write the corresponding-source pointer (GPL-3.0 section 6)
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          SELF_SHA: ${{ github.sha }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $dist = (Resolve-Path dist).Path
+          $srcRoot = (Resolve-Path src).Path
+
+          $lines = @(git -C src submodule status --recursive)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git -C src add -A
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::git add -A failed"; exit 1 }
+          $staged = @(git -C src diff --cached --name-only)
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::git diff --cached failed"; exit 1 }
+          if ($staged.Count -gt 0) {
+            Write-Host "committing $($staged.Count) path(s) into the overlay"
+            $staged | ForEach-Object { Write-Host "  $_" }
+            git -C src -c user.name="OptiScaler zh-cn build" -c user.email="zh-cn-build@users.noreply.github.com" -c commit.gpgsign=false commit --no-verify -m "zh-cn localization overlay (generated during the build)"
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not commit the localization overlay"; exit 1 }
+          }
+          else {
+            Write-Host "no working tree change to commit; the tree already equals upstream"
+          }
+
+          $overlaySha = (git -C src rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($overlaySha)) {
+            Write-Host "::error::could not resolve the overlay commit id"
+            exit 1
+          }
+          $leftover = @(git -C src status --porcelain --ignore-submodules=dirty)
+          if ($leftover.Count -gt 0) {
+            Write-Host "::warning::still uncommitted after the overlay commit:"
+            $leftover | ForEach-Object { Write-Host "  $_" }
+          }
+          $tracked = @(git -C src ls-tree -r --name-only HEAD)
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::git ls-tree failed"; exit 1 }
+          foreach ($required in @(
+              "OptiScaler/menu/menu_common.cpp",
+              "OptiScaler.ini",
+              "OptiScaler/menu/font/CJK_Compressed.h")) {
+            if ($tracked -notcontains $required) {
+              Write-Host "::error::$required is not in the commit that the source bundle is built from; an ignore rule or a failed generator dropped it"
+              exit 1
+            }
+          }
+
+          $changedFiles = @(git -C src diff --name-only $env:UPSTREAM_SHA HEAD)
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not list overlay files"; exit 1 }
+
+          $patch = Join-Path $dist "overlay.patch"
+          if (Test-Path -LiteralPath $patch) { Remove-Item $patch -Force }
+          git -C src diff --binary --output="$patch" $env:UPSTREAM_SHA HEAD
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not write the overlay patch"; exit 1 }
+          if (-not (Test-Path -LiteralPath $patch) -or (Get-Item $patch).Length -eq 0) {
+            Write-Host "::error::the overlay patch is empty; the binary would not be reproducible from the pointer"
+            exit 1
+          }
+          Write-Host ("overlay.patch  {0} bytes ({1:N1} KB)  {2} -> {3}" -f `
+            (Get-Item $patch).Length, ((Get-Item $patch).Length / 1KB), $env:UPSTREAM_SHA, $overlaySha)
+
+          $urls = @{}
+          $gitmodules = Join-Path $srcRoot ".gitmodules"
+          if (Test-Path -LiteralPath $gitmodules) {
+            $cfg = @(git -C src config -f $gitmodules --get-regexp '^submodule\..*\.(path|url)$')
+            if ($cfg.Count -eq 0) {
+              Write-Host "::warning::could not read submodule paths/urls from .gitmodules; the pointer will not list urls"
+            }
+            $pending = @{}
+            foreach ($line in $cfg) {
+              if ($line -match '^submodule\.(.+?)\.(path|url)\s+(.+)$') {
+                $name = $Matches[1]; $key = $Matches[2]; $val = $Matches[3].Trim()
+                if (-not $pending.ContainsKey($name)) { $pending[$name] = @{} }
+                $pending[$name][$key] = $val
+              }
+            }
+            foreach ($name in @($pending.Keys)) {
+              $entry = $pending[$name]
+              if ($entry.ContainsKey("path") -and $entry.ContainsKey("url")) {
+                $urls[$entry["path"]] = $entry["url"]
+              }
+            }
+          }
+          else {
+            Write-Host "::warning::no .gitmodules in the checkout; the source pointer will not list submodule urls"
+          }
+
+          $shas = Join-Path $dist "submodule-shas.txt"
+          if (Test-Path $shas) { Remove-Item $shas -Force }
+          $rows = @()
+          foreach ($line in $lines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -notmatch '^([ +\-U])([0-9a-f]{40,64}) (\S.*?)(?: \([^)]*\))?$') {
+              Write-Host "::warning::could not parse submodule status line '$line'"
+              continue
+            }
+            $state = $Matches[1]
+            $recordedSha = $Matches[2]
+            $p = $Matches[3]
+            if ($state -eq '-') {
+              Write-Host "::warning::submodule $p is not initialized, left out of the source pointer"
+              continue
+            }
+            $target = Join-Path $srcRoot $p
+            if (-not (Test-Path -LiteralPath $target)) {
+              Write-Host "::warning::submodule path $p does not exist on disk, left out of the source pointer"
+              continue
+            }
+            $subSha = (git -C $target rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($subSha)) {
+              Write-Host "::error::could not resolve the checked out commit of submodule $p"
+              exit 1
+            }
+            $note = ""
+            if ($subSha -ne $recordedSha) { $note = "  (recorded $recordedSha, checked out $subSha)" }
+            Add-Content -Path $shas -Value "$p $subSha$note"
+            $url = if ($urls.ContainsKey($p)) { $urls[$p] } else { "" }
+            $rows += [pscustomobject]@{ Path = $p; Url = $url; Sha = $subSha; Recorded = $recordedSha }
+            Write-Host "source pointer lists submodule $p @ $subSha$note"
+          }
+          if ($rows.Count -eq 0) {
+            Write-Host "::warning::no submodule was resolved; the source pointer only names the main repository"
+          }
+
+          $lines | Out-File -FilePath "$dist/submodules.txt" -Encoding utf8
+          $env:UPSTREAM_SHA | Out-File -FilePath "$dist/upstream-sha.txt" -Encoding utf8
+
+          $descriptions = @{
+            "OptiScaler/menu/menu_common.cpp"      = "UI 字符串按 ``tools_cn/dict_v10.json`` 替换为中文；在字体初始化处插入 CJK 合并块"
+            "OptiScaler.ini"                       = "仅注释行翻译，配置项与取值逐字节不变"
+            "OptiScaler/menu/font/CJK_Compressed.h" = "新增文件，内嵌的 CJK 字体子集（由 ``tools_cn/build_font.py`` 生成）"
+          }
+          $upstreamRepo = "https://github.com/$env:UPSTREAM_REPOSITORY"
+          $md = @(
+            '# 对应源码 / Corresponding source',
+            '',
+            '本包分发的是上游 OptiScaler 的汉化覆盖构建（overlay build）。',
+            '按照 GPL-3.0 第 6 条，对应源码通过下面的**指针**给出，而不是随包附带一份完整快照：',
+            '所有输入都是公开、不可变的 git 对象，按 commit 与补丁即可准确重建对应源码树（临时自签名证书、编译器版本与未固定依赖可能影响产物字节）。',
+            '',
+            '## 主仓库',
+            '',
+            ('- 仓库：<' + $upstreamRepo + '>'),
+            ('- commit：`' + $env:UPSTREAM_SHA + '`'),
+            ('- 构建仓库 commit：`LINKKDON/OptiScaler-zhcn@' + $env:SELF_SHA + '`'),
+            ('- 复现：`git clone ' + $upstreamRepo + ' && git -C OptiScaler checkout ' + $env:UPSTREAM_SHA + '`'),
+            '',
+            '## 子模块',
+            '',
+            '上游 `.gitmodules` 声明的子模块，均按下列 commit 检出（与本包构建时一致）：',
+            '',
+            '| 路径 | commit | 仓库 |',
+            '| --- | --- | --- |'
+          )
+          foreach ($r in $rows) {
+            $link = if ($r.Url) { '<' + $r.Url + '>' } else { '（见 .gitmodules）' }
+            $md += ('| `' + $r.Path + '` | `' + $r.Sha + '` | ' + $link + ' |')
+          }
+          $md += @(
+            '',
+            '初始化：`git submodule update --init --recursive`（在检出的主仓库根目录执行）。',
+            '',
+            '## 汉化补丁',
+            '',
+            ('本包对应的补丁是同一 Release 里的 `overlay.patch`（`git diff ' + $env:UPSTREAM_SHA.Substring(0, 9) + ' HEAD`，二进制安全）。'),
+            '在上游 commit 的检出上应用它，得到的就是编译本包的确切源码树：',
+            '',
+            '```bash',
+            ('git clone ' + $upstreamRepo),
+            'cd OptiScaler',
+            ('git checkout ' + $env:UPSTREAM_SHA),
+            'git submodule update --init --recursive',
+            'git apply --binary overlay.patch',
+            '```',
+            '',
+            ('补丁共涉及 ' + $changedFiles.Count + ' 个文件（见下节）。它之所以必要：汉化在构建期注入，产物来自打过补丁的树，而不是原始上游 commit；'),
+            '只有 commit id + 补丁合起来才唯一确定对应源码树。',
+            '',
+            '## 补丁涉及的文件',
+            '',
+            '| 文件 | 改动 |',
+            '| --- | --- |'
+          )
+          foreach ($f in $changedFiles) {
+            $desc = if ($descriptions.ContainsKey($f)) { $descriptions[$f] } else { '由汉化脚本按 `tools_cn/dict_v10.json` 修改或生成' }
+            $md += ('| `' + $f + '` | ' + $desc + ' |')
+          }
+          $md += @(
+            '',
+            '脚本与字典见 <https://github.com/LINKKDON/OptiScaler-zhcn>：',
+            '',
+            '- `tools_cn/localize.py` —— 注入译文与字体合并块',
+            '- `tools_cn/localize_ini.py` —— 仅翻译 INI 注释',
+            '- `tools_cn/build_font.py` —— 生成 `CJK_Compressed.h`',
+            '- `tools_cn/dict_v10.json`、`tools_cn/dict_ini.json` —— 翻译字典',
+            '',
+            '## 说明',
+            '',
+            '上游仓库、全部子模块与本仓库均公开可访问，任何第三方都能按上述 commit 与补丁取得完整源码。',
+            '若某个 commit 将来变得不可达，请提 issue，届时会改回随包附带完整源码快照。'
+          )
+          $md -join "`n" | Out-File -FilePath "$dist/SOURCE.md" -Encoding utf8
+          Write-Host ("SOURCE.md  {0} bytes, {1} submodule(s), {2} changed file(s)" -f (Get-Item "$dist/SOURCE.md").Length, $rows.Count, $changedFiles.Count)
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+
+      - name: Render the release notes
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_DESCRIBE: ${{ steps.upstream.outputs.describe }}
+          ARCHIVE: ${{ steps.version.outputs.archive }}
+          UPSTREAM_REF: ${{ env.UPSTREAM_REF }}
+          IS_SIGNED: ${{ inputs.signed }}
+        run: |
+          $env:BUILD_DATE = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+          if ($env:UPSTREAM_REF -and $env:UPSTREAM_REF -ne "master") {
+            $notice = @(
+              ('> **构建目标**：上游 tag `' + $env:UPSTREAM_REF + '`（历史版本）。'),
+              '> 汉化字典基于 `master` 编写；该版本中措辞已被上游改动的注释会保留英文原文，',
+              '> 因此本包的中文完整度低于夜间测试版。配置项与取值不受影响。'
+            ) -join "`n"
+          }
+          else {
+            $notice = @(
+              '> **构建目标**：上游 `master` 最新提交（夜间测试版）。',
+              '> 汉化字典与本版本同步维护，注释完整度最高。'
+            ) -join "`n"
+          }
+          $env:BUILD_TARGET_NOTICE = $notice.Trim()
+          if (Test-Path dist/coverage.json) {
+            $c = Get-Content -Raw dist/coverage.json | ConvertFrom-Json
+            $delta = [int]$c.delta
+            $sign = if ($delta -gt 0) { "+$delta" } else { "$delta" }
+            $env:MAX_DROP = [string]([int]$c.max_drop)
+            if ($c.report_only) {
+              $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%）；对照 master 基线 {3}（{4}），仅供参考" -f `
+                $c.translated, $c.total, $c.percent, $c.baseline, $sign)
+            }
+            else {
+              $env:COVERAGE = ("中文串 {0} / 共 {1} 条（{2}%），基线 {3}（{4}）" -f `
+                $c.translated, $c.total, $c.percent, $c.baseline, $sign)
+            }
+          }
+          else {
+            $env:MAX_DROP = "20"
+            $env:COVERAGE = "覆盖率数据缺失（dist/coverage.json 未生成），见构建日志"
+          }
+          $template = if ($env:IS_SIGNED -eq "true") {
+            "self/.github/release-notes-signed.md"
+          }
+          else {
+            "self/.github/release-notes-auto.md"
+          }
+          python self/tools_cn/render_notes.py --template $template --out dist/notes.md `
+            --require UPSTREAM_SHA UPSTREAM_DESCRIBE BUILD_DATE ARCHIVE BUILD_TARGET_NOTICE COVERAGE MAX_DROP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload the build artifacts
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.signed && 'OptiScaler-zhcn-signed-' || 'OptiScaler-zhcn-' }}${{ steps.version.outputs.filename }}
+          if-no-files-found: error
+          path: |
+            dist/*.7z
+            dist/SHA256SUMS.txt
+            dist/SOURCE.md
+            dist/overlay.patch
+            dist/submodules.txt
+            dist/submodule-shas.txt
+            dist/upstream-sha.txt
+            dist/notes.md
+
+      - name: Publish the release
+        if: steps.check.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          IS_SIGNED: ${{ inputs.signed }}
+          ARCHIVE: ${{ steps.version.outputs.archive }}
+          FILENAME: ${{ steps.version.outputs.filename }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $tagPrefix = if ($env:IS_SIGNED -eq "true") { "zh-cn-signed-" } else { "zh-cn-" }
+          $tag = "$tagPrefix$env:FILENAME"
+          $title = if ($env:IS_SIGNED -eq "true") {
+            "OptiScaler 简体中文（已签名） $env:VERSION ($env:FILENAME)"
+          }
+          else {
+            "OptiScaler 简体中文 $env:VERSION ($env:FILENAME)"
+          }
+
+          $assets = @(
+            "dist/$env:ARCHIVE",
+            "dist/SHA256SUMS.txt",
+            "dist/SOURCE.md",
+            "dist/overlay.patch",
+            "dist/submodules.txt",
+            "dist/upstream-sha.txt"
+          )
+          if (Test-Path "dist/submodule-shas.txt") { $assets += "dist/submodule-shas.txt" }
+
+          # Never clobber or delete an existing published release. Collect all
+          # existing release tags (including drafts) and pick a unique revision
+          # suffix when rebuilding on the same day/version, then create as draft,
+          # verify every asset uploaded, and publish atomically.
+          $relRawLines = gh api --paginate --slurp "repos/$env:GH_REPO/releases?per_page=100" 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::could not list existing releases: $($relRawLines | Out-String)"
+            exit 1
+          }
+          $relRaw = ($relRawLines | Out-String).Trim()
+          $relParsed = if ([string]::IsNullOrWhiteSpace($relRaw)) { @() } else { @($relRaw | ConvertFrom-Json) }
+          $existingTags = @{}
+          foreach ($entry in $relParsed) {
+            if ($null -eq $entry) { continue }
+            $items = if ($entry -is [System.Array]) { @($entry) } else { @($entry) }
+            foreach ($rel in $items) {
+              if (-not [string]::IsNullOrWhiteSpace($rel.tag_name)) {
+                $existingTags[$rel.tag_name] = $true
+              }
+            }
+          }
+
+          $baseTag = $tag
+          $chosen = ""
+          for ($rev = 1; $rev -le 50; $rev++) {
+            $candidate = if ($rev -eq 1) { $baseTag } else { "$baseTag-r$rev" }
+            if ($existingTags.ContainsKey($candidate)) { continue }
+            $refCheck = gh api "repos/$env:GH_REPO/git/ref/tags/$candidate" 2>&1
+            if ($LASTEXITCODE -eq 0) { continue }
+            $refErr = ($refCheck | Out-String)
+            if ($refErr -notmatch 'HTTP 404|Not Found') {
+              Write-Host "::error::failed checking tag ${candidate}: $refErr"
+              exit 1
+            }
+            $chosen = $candidate
+            break
+          }
+          if ([string]::IsNullOrWhiteSpace($chosen)) {
+            Write-Host "::error::could not find a free release tag starting from $baseTag"
+            exit 1
+          }
+          $tag = $chosen
+          Write-Host "creating draft release $tag"
+          gh release create "$tag" @assets `
+            --draft `
+            --target "$env:GITHUB_SHA" `
+            --title "$title" `
+            --notes-file dist/notes.md `
+            --prerelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $draftRaw = gh release view "$tag" --json assets 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::failed verifying draft release ${tag}: $($draftRaw | Out-String)"
+            exit 1
+          }
+          $draftAssets = @(($draftRaw | Out-String | ConvertFrom-Json).assets)
+          $actualAssets = @{}
+          foreach ($da in $draftAssets) {
+            $actualAssets[$da.name] = [int64]$da.size
+          }
+          $missingOrMismatch = @()
+          foreach ($localPath in $assets) {
+            $fi = Get-Item -LiteralPath $localPath
+            if (-not $actualAssets.ContainsKey($fi.Name)) {
+              $missingOrMismatch += "missing $($fi.Name)"
+            }
+            elseif ($actualAssets[$fi.Name] -ne $fi.Length) {
+              $missingOrMismatch += "size mismatch $($fi.Name): remote=$($actualAssets[$fi.Name]) local=$($fi.Length)"
+            }
+          }
+          if ($draftAssets.Count -ne $assets.Count -or $missingOrMismatch.Count -gt 0) {
+            Write-Host "::error::draft release $tag asset verification failed (remote=$($draftAssets.Count), expected=$($assets.Count)): $($missingOrMismatch -join '; '); leaving it unpublished"
+            exit 1
+          }
+          gh release edit "$tag" --draft=false --prerelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "published $tag ($($draftAssets.Count) assets)"
+
+      # ------------------------------------------------------------------
+      # Failure tracking
+      #
+      # One issue per caller workflow (label build-failure, title naming the
+      # caller workflow) is opened or refreshed by every failed master build
+      # and closed by the next one that publishes.
+      # ------------------------------------------------------------------
+      - name: Upload the diagnostics of a failed build
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            dist/coverage.json
+            dist/drift-report.md
+            dist/todo.json
+            dist/injected-strings.json
+
+      - name: Open or refresh the failure issue
+        if: failure() && env.UPSTREAM_REF == 'master'
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $sha = if ($env:UPSTREAM_SHA) { $env:UPSTREAM_SHA } else { 'unknown' }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $lines = @(
+            ('`{0}` 构建失败。这个 Issue 由工作流自动维护：之后再失败会更新正文，构建成功并发布后自动关闭。' -f $env:ISSUE_WORKFLOW_NAME),
+            '',
+            ('- 运行：{0}' -f $run),
+            ('- 上游 commit：`{0}`' -f $sha),
+            '- 哪一步失败、完整日志：见运行页面。覆盖率、漂移报告和待翻译草稿 `todo.json` 在这次运行的 artifact `diagnostics-*` 里（失败前已经生成的才有）。',
+            ''
+          )
+          if (Test-Path dist/coverage.json) {
+            $c = Get-Content -Raw dist/coverage.json | ConvertFrom-Json
+            $lines += ('覆盖率：translated={0} total={1} baseline={2} delta={3}' -f $c.translated, $c.total, $c.baseline, $c.delta)
+            $lines += ''
+          }
+          (($lines -join "`n") + "`n") | Set-Content -Path dist/failure-issue.md -Encoding utf8 -NoNewline
+          if (Test-Path dist/drift-report.md) {
+            Get-Content -Raw -Encoding utf8 dist/drift-report.md | Add-Content -Path dist/failure-issue.md -Encoding utf8
+          }
+          $marker = $sha.Substring(0, [Math]::Min(12, $sha.Length))
+          python self/tools_cn/report_issue.py open --label build-failure --title ('构建失败：{0}' -f $env:ISSUE_WORKFLOW_NAME) `
+            --body-file dist/failure-issue.md --marker $marker `
+            --comment ('又失败了一次，这次上游是 `{0}`：{1}' -f $sha, $run) `
+            --description 'A master build failed; closed by the next successful build'
+          exit $LASTEXITCODE
+
+      - name: Close the failure issue
+        if: success() && steps.check.outputs.skip != 'true' && env.UPSTREAM_REF == 'master'
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          python self/tools_cn/report_issue.py close --label build-failure --title ('构建失败：{0}' -f $env:ISSUE_WORKFLOW_NAME) `
+            --comment ('构建已恢复并发布：{0}' -f $run)
+          # A published release must not turn red over the bookkeeping.
+          if ($LASTEXITCODE -ne 0) { Write-Host '::warning::could not close the failure issue' }
+          exit 0

@@ -29,8 +29,8 @@ upstream-version: {{UPSTREAM_DESCRIBE}}
 {{COVERAGE}}
 
 这是「本版字典还能命中上游多少条可译字面量」的实测值。上游改动菜单措辞后，未跟进的
-条目会退回英文，所以这个数字会随上游漂移；构建脚本会在它相对基线一次掉超过 20 条时
-直接失败，掉 1–20 条时只报警。
+条目会退回英文，所以这个数字会随上游漂移；构建脚本会在它相对基线一次掉超过 {{MAX_DROP}} 条时
+直接失败，掉 1–{{MAX_DROP}} 条时只报警。
 
 ## 许可证 / License
 
@@ -45,9 +45,10 @@ upstream-version: {{UPSTREAM_DESCRIBE}}
 * `submodule-shas.txt` —— 实际参与构建的每个子模块路径与提交，
   若与上游记录的版本不一致会标注 `(recorded …, checked out …)`
 * `upstream-sha.txt` —— 构建时使用的上游 commit
+* `SHA256SUMS.txt` —— `.7z` 压缩包与解压后 `OptiScaler.dll` 的 SHA256 校验值
 
 之所以用指针而不是随包附带完整源码快照：本包的全部输入都是公开、不可变的 git 对象，
-按 commit + 补丁即可逐字节复现；而完整快照有 565 MB，其中约 500 MB 是两个 FidelityFX SDK
+按 commit + 补丁即可准确重建对应源码树（编译器版本与未固定依赖可能影响产物字节）；而完整快照有 565 MB，其中约 500 MB 是两个 FidelityFX SDK
 子模块里的预编译 DLL 与文档，它们并不参与编译。若将来某个 commit 变得不可达，会改回随包
 附带完整快照。
 

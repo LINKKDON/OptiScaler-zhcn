@@ -60,6 +60,17 @@ FONT_HEADER = "font/CJK_Compressed.h"
 DICT = {}
 
 
+# Context-scoped overrides for literals that mean different things at different
+# call sites. Each tuple is (filename, prefix_regex, suffix_regex, source_literal, target),
+# checked on the tokenizer's non-comment code view (prior string contents masked).
+# "Light" is the light UI theme in RenderThemeSettings, while in the
+# OptiSharpen Texture Strength row it is the weak preset button next to "Strong".
+CONTEXT_OVERRIDES = (
+    ("menu_common.cpp", re.compile(r'\bImGui::CalcTextSize\s*\(\s*$'), re.compile(r'^\s*[,)]'), "Light", "轻"),
+    ("menu_common.cpp", re.compile(r'\bImGui::Button\s*\(\s*$'), re.compile(r'^\s*[,)]'), "Light", "轻"),
+)
+
+
 def decode_c(s: str) -> str:
     out, i, n = [], 0, len(s)
     while i < n:
@@ -70,18 +81,59 @@ def decode_c(s: str) -> str:
         if i >= n:
             out.append("\\"); break
         e = s[i]; i += 1
+        if e in "01234567":
+            oct_digits = e
+            while len(oct_digits) < 3 and i < n and s[i] in "01234567":
+                oct_digits += s[i]
+                i += 1
+            val = int(oct_digits, 8)
+            if val <= 0xFF:
+                out.append(chr(val))
+            else:
+                out.append("\\" + oct_digits)
+            continue
         m = {"n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b",
-             "f": "\f", "v": "\v", "0": "\0"}.get(e)
+             "f": "\f", "v": "\v"}.get(e)
         if m:
             out.append(m)
         elif e in "\\\"'?":
             out.append(e)
         elif e == "x":
-            h = s[i:i + 2]; out.append(chr(int(h, 16)) if h else "x"); i += len(h)
+            j = i
+            while j < n and s[j] in "0123456789abcdefABCDEF":
+                j += 1
+            h = s[i:j]
+            if h:
+                val = int(h, 16)
+                if val <= 0xFF:
+                    out.append(chr(val))
+                else:
+                    out.append("\\x" + h)
+                i = j
+            else:
+                out.append("\\x")
         elif e == "u":
-            h = s[i:i + 4]; out.append(chr(int(h, 16)) if len(h) == 4 else "u"); i += len(h)
+            h = s[i:i + 4]
+            if len(h) == 4 and all(ch in "0123456789abcdefABCDEF" for ch in h):
+                cp = int(h, 16)
+                if 0xD800 <= cp <= 0xDFFF:
+                    out.append("\\u" + h)
+                else:
+                    out.append(chr(cp))
+                i += 4
+            else:
+                out.append("\\u")
         elif e == "U":
-            h = s[i:i + 8]; out.append(chr(int(h, 16)) if len(h) == 8 else "U"); i += len(h)
+            h = s[i:i + 8]
+            if len(h) == 8 and all(ch in "0123456789abcdefABCDEF" for ch in h):
+                cp = int(h, 16)
+                if cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                    out.append(chr(cp))
+                else:
+                    out.append("\\U" + h)
+                i += 8
+            else:
+                out.append("\\U")
         else:
             out.append(e)
     return "".join(out)
@@ -89,7 +141,8 @@ def decode_c(s: str) -> str:
 
 def encode_c(s: str) -> str:
     out = []
-    for ch in s:
+    n = len(s)
+    for idx, ch in enumerate(s):
         if ch == "\\":
             out.append("\\\\")
         elif ch == '"':
@@ -100,27 +153,84 @@ def encode_c(s: str) -> str:
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
+        elif ch == "\a":
+            out.append("\\a")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\v":
+            out.append("\\v")
+        elif ch == "\0":
+            out.append("\\000" if idx + 1 < n and s[idx + 1] in "01234567" else "\\0")
         else:
             out.append(ch)
     return "".join(out)
 
 
-def process_line(line: str, in_block: bool):
-    out, i, n = [], 0, len(line)
+def _mask_code_literals(code_text: str) -> str:
+    """Replace string-literal interiors with spaces while keeping offsets intact."""
+    out = list(code_text)
+    i, n = 0, len(code_text)
+    while i < n:
+        c = code_text[i]
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if code_text[j] == "\\":
+                    j += 2; continue
+                if code_text[j] == "'":
+                    break
+                j += 1
+            for k in range(i + 1, min(j, n)):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = min(j + 1, n)
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if code_text[j] == "\\":
+                    j += 2; continue
+                if code_text[j] == '"':
+                    break
+                j += 1
+            for k in range(i + 1, min(j, n)):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = min(j + 1, n)
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _process_line_counted(line: str, in_block: bool, context_rules=(),
+                          code_line: str | None = None,
+                          code_view: str | None = None,
+                          skip_starts=None, line_offset: int = 0):
+    out, i, n, replaced = [], 0, len(line), 0
+    code_buf = [] if context_rules else None
+    after_line = code_line if code_line is not None else line
     while i < n:
         c = line[i]
         if in_block:
             end = line.find("*/", i)
             if end == -1:
-                out.append(line[i:]); return "".join(out), True
-            out.append(line[i:end + 2]); i = end + 2; in_block = False; continue
+                out.append(line[i:]); return "".join(out), True, replaced
+            out.append(line[i:end + 2])
+            if code_buf is not None:
+                code_buf.append(" " * (end + 2 - i))
+            i = end + 2; in_block = False; continue
         if line.startswith("//", i):
-            out.append(line[i:]); return "".join(out), False
+            out.append(line[i:]); return "".join(out), False, replaced
         if c == "/" and i + 1 < n and line[i + 1] == "*":
             end = line.find("*/", i + 2)
             if end == -1:
-                out.append(line[i:]); return "".join(out), True
-            out.append(line[i:end + 2]); i = end + 2; continue
+                out.append(line[i:]); return "".join(out), True, replaced
+            out.append(line[i:end + 2])
+            if code_buf is not None:
+                code_buf.append(" " * (end + 2 - i))
+            i = end + 2; continue
         if c == '"':
             j = i + 1
             while j < n:
@@ -129,14 +239,54 @@ def process_line(line: str, in_block: bool):
                 if line[j] == '"':
                     j += 1; break
                 j += 1
-            value = decode_c(line[i + 1:j - 1])
-            if value in DICT:
-                out.append('"' + encode_c(DICT[value]) + '"')
-            else:
+            if skip_starts and (line_offset + i) in skip_starts:
                 out.append(line[i:j])
+            else:
+                value = decode_c(line[i + 1:j - 1])
+                override_target = None
+                if context_rules and code_buf is not None:
+                    # Only apply if the literal itself sits in live code (not #if 0)
+                    in_live_code = (code_line is None) or (code_line[i:j] == line[i:j])
+                    if in_live_code:
+                        if code_view is not None:
+                            abs_i = line_offset + i
+                            abs_j = line_offset + j
+                            prefix = code_view[max(0, abs_i - 256):abs_i]
+                            suffix = code_view[abs_j:abs_j + 256]
+                        else:
+                            prefix = "".join(code_buf)
+                            suffix = after_line[j:]
+                        for prefix_re, suffix_re, src, dst in context_rules:
+                            if value == src and prefix_re.search(prefix) and suffix_re.match(suffix):
+                                override_target = dst
+                                break
+                if override_target is not None:
+                    target = override_target
+                    out.append('"' + encode_c(target) + '"')
+                    if target != value:
+                        replaced += 1
+                elif value in DICT:
+                    target = DICT[value]
+                    out.append('"' + encode_c(target) + '"')
+                    if target != value:
+                        replaced += 1
+                else:
+                    out.append(line[i:j])
+            if code_buf is not None:
+                code_buf.append('"' + (" " * max(0, j - i - 2)) + ('"' if j - i >= 2 else ''))
             i = j; continue
-        out.append(c); i += 1
-    return "".join(out), in_block
+        out.append(c)
+        if code_buf is not None:
+            code_buf.append(after_line[i] if i < len(after_line) else c)
+        i += 1
+    return "".join(out), in_block, replaced
+
+
+def process_line(line: str, in_block: bool, context_rules=(), code_line: str | None = None):
+    new_line, in_block, _ = _process_line_counted(
+        line, in_block, context_rules=context_rules, code_line=code_line,
+    )
+    return new_line, in_block
 
 
 def _skip_continued(text: str, j: int) -> int:
@@ -232,16 +382,17 @@ def scan_runs(text: str) -> list:
     return runs
 
 
-def apply_units(text: str):
+def _apply_units_with_spans(text: str):
     """Translate stretches of adjacent literals whose joined value is a DICT key.
 
     Within a run the longest matching stretch starting at each literal wins.
     The first literal of the stretch gets the translation and the others are
     emptied to "", which keeps the line structure (and so compiler messages
     and the per-line pass after this one) intact: "x" "" is the same C++
-    string as "x". Returns (new_text, number of stretches replaced).
+    string as "x". Returns (new_text, number of stretches replaced, written_starts).
     """
-    pieces, last, count = [], 0, 0
+    pieces, last, out_len, count = [], 0, 0, 0
+    written_starts = set()
     for run in scan_runs(text):
         i = 0
         while i < len(run) - 1:
@@ -257,17 +408,32 @@ def apply_units(text: str):
             j, joined, value = hit
             if value != joined:  # an identity entry would never settle
                 start, end, _ = run[i]
-                pieces.append(text[last:start])
-                pieces.append('"' + encode_c(value) + '"')
+                chunk = text[last:start]
+                pieces.append(chunk)
+                out_len += len(chunk)
+                written_starts.add(out_len)
+                rep = '"' + encode_c(value) + '"'
+                pieces.append(rep)
+                out_len += len(rep)
                 last = end
                 for s, e, _ in run[i + 1:j]:
-                    pieces.append(text[last:s])
+                    gap = text[last:s]
+                    pieces.append(gap)
+                    out_len += len(gap)
+                    written_starts.add(out_len)
                     pieces.append('""')
+                    out_len += 2
                     last = e
                 count += 1
             i = j
     pieces.append(text[last:])
-    return "".join(pieces), count
+    return "".join(pieces), count, written_starts
+
+
+def apply_units(text: str):
+    """Public wrapper returning (new_text, number of stretches replaced)."""
+    new_text, count, _ = _apply_units_with_spans(text)
+    return new_text, count
 
 
 def apply_dict(path: Path) -> int:
@@ -277,22 +443,29 @@ def apply_dict(path: Path) -> int:
     text = data.decode("utf-8-sig")
     # Whole-sentence keys first, on the same line-normalised text the per-line
     # pass works on. encode_c() escapes newlines, so the line split survives.
-    unit_text, unit_count = apply_units("\n".join(text.splitlines()))
+    unit_text, unit_count, written_starts = _apply_units_with_spans("\n".join(text.splitlines()))
     lines = unit_text.split("\n")
+    file_rules = [(pre, suf, src, dst) for fname, pre, suf, src, dst in CONTEXT_OVERRIDES
+                  if fname == path.name]
+    code_text = strip_noncode(unit_text) if file_rules else None
+    code_lines = code_text.split("\n") if code_text is not None else None
+    code_view = _mask_code_literals(code_text) if code_text is not None else None
     in_block = False
+    line_count = 0
+    line_offset = 0
     for li, line in enumerate(lines):
-        lines[li], in_block = process_line(line, in_block)
+        lines[li], in_block, n_rep = _process_line_counted(
+            line, in_block, context_rules=file_rules,
+            code_line=code_lines[li] if code_lines is not None else None,
+            code_view=code_view,
+            skip_starts=written_starts, line_offset=line_offset,
+        )
+        line_count += n_rep
+        line_offset += len(line) + 1
     new_text = "\n".join(lines)
     if text.endswith("\n") and not new_text.endswith("\n"):
         new_text += "\n"
-    # count replacements (measured from unit_text, so a fragment emptied by a
-    # whole-sentence replacement is not counted a second time). A whole-sentence
-    # unit counts once, however many literals it spans, so with such keys in the
-    # dictionary "keys translated" is lower than the number of literals rewritten.
-    cnt = unit_count + sum(
-        max(0, unit_text.count(f'"{encode_c(k)}"') - new_text.count(f'"{encode_c(k)}"'))
-        for k in DICT
-    )
+    cnt = unit_count + line_count
     path.write_text(new_text, encoding="utf-8-sig" if had_bom else "utf-8",
                     newline="\r\n" if crlf else "\n")
     return cnt
@@ -476,7 +649,8 @@ def strip_noncode(text: str, keep_line_comments: bool = False) -> str:
         if dead():
             blank(i, i + 1)
             i += 1
-            line_start = False
+            if c not in " \t":
+                line_start = False
             continue
 
         if text.startswith("//", i):
@@ -795,16 +969,23 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
         failures += 1
         print(f"  FAIL exact duplicate keys ({len(dups)}): {dups}", file=sys.stderr)
 
-    empty = [k for k, v in data.items() if not k or not v or not str(v).strip()]
+    non_str = [(k, type(v).__name__) for k, v in data.items() if not isinstance(v, str)]
+    if non_str:
+        failures += 1
+        print(f"  FAIL non-string values ({len(non_str)}): {non_str[:10]}", file=sys.stderr)
+
+    str_data = {k: v for k, v in data.items() if isinstance(v, str)}
+
+    empty = [k for k, v in str_data.items() if not k or not v.strip()]
     if empty:
         failures += 1
         print(f"  FAIL empty key/value ({len(empty)}): {empty[:10]}", file=sys.stderr)
 
     bad_ids = []
-    for k, v in data.items():
+    for k, v in str_data.items():
         if "##" in k:
             suffix = k[k.index("##"):].rstrip()
-            if not str(v).rstrip().endswith(suffix):
+            if not v.rstrip().endswith(suffix):
                 bad_ids.append((k, v, suffix))
     if bad_ids:
         failures += 1
@@ -812,15 +993,15 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
         for k, v, s in bad_ids[:10]:
             print(f"        {k!r} -> {v!r} lacks suffix {s!r}", file=sys.stderr)
 
-    bad_conv = [(k, v) for k, v in data.items() if _conversions(k) != _conversions(str(v))]
+    bad_conv = [(k, v) for k, v in str_data.items() if _conversions(k) != _conversions(v)]
     if bad_conv:
         failures += 1
         print(f"  FAIL printf conversion mismatch ({len(bad_conv)}):", file=sys.stderr)
         for k, v in bad_conv[:10]:
-            print(f"        {k!r} {_conversions(k)} -> {v!r} {_conversions(str(v))}", file=sys.stderr)
+            print(f"        {k!r} {_conversions(k)} -> {v!r} {_conversions(v)}", file=sys.stderr)
 
-    bad_brace = [(k, v) for k, v in data.items()
-                 if k.count("{") != str(v).count("{") or k.count("}") != str(v).count("}")]
+    bad_brace = [(k, v) for k, v in str_data.items()
+                 if k.count("{") != v.count("{") or k.count("}") != v.count("}")]
     if bad_brace:
         failures += 1
         print(f"  FAIL brace placeholder mismatch ({len(bad_brace)}):", file=sys.stderr)
@@ -834,8 +1015,8 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
     # only sees "the theme font did nothing". Keep the known path components
     # untranslated so a later batch cannot re-introduce the bug.
     path_components = {"Fonts", "fonts"}
-    bad_paths = [(k, v) for k, v in data.items()
-                 if k in path_components and str(v) != k]
+    bad_paths = [(k, v) for k, v in str_data.items()
+                 if k in path_components and v != k]
     if bad_paths:
         failures += 1
         print(f"  FAIL filesystem path component translated ({len(bad_paths)}):",
@@ -845,11 +1026,11 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
                   file=sys.stderr)
 
     folded = {}
-    for k in data:
+    for k in str_data:
         folded.setdefault(k.casefold(), []).append(k)
     case_dups = [v for v in folded.values() if len(v) > 1]
-    mixed = [g for g in case_dups if len({data[k] for k in g}) > 1]
-    same = [g for g in case_dups if len({data[k] for k in g}) == 1]
+    mixed = [g for g in case_dups if len({str_data[k] for k in g}) > 1]
+    same = [g for g in case_dups if len({str_data[k] for k in g}) == 1]
     if mixed:
         # Not advisory: the two spellings are both live upstream strings, so a
         # different translation means the same label reads two ways depending
@@ -861,7 +1042,7 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
         for grp in mixed[:10]:
             print(f"        {grp}", file=sys.stderr)
             for k in grp:
-                print(f"          {k!r} -> {data[k]!r}", file=sys.stderr)
+                print(f"          {k!r} -> {str_data[k]!r}", file=sys.stderr)
     if same:
         level = "FAIL" if strict_case_dup else "WARNING"
         stream = sys.stderr if strict_case_dup else sys.stdout
@@ -884,8 +1065,13 @@ def check_dict(dict_path: Path, strict_case_dup: bool = False) -> int:
 
 def load_dict(path: Path) -> None:
     global DICT
-    DICT = json.loads(path.read_text(encoding="utf-8"))
-    assert all(v for v in DICT.values()), "empty translation value"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    for k, v in data.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
+            raise ValueError(f"{path}: invalid entry {k!r} -> {v!r}")
+    DICT = data
 
 
 # --------------------------------------------------------------------------- #
@@ -924,16 +1110,8 @@ GUID_RE = re.compile(r"^\{\{[^}]*\}\}$")
 PERCENT_WARN_DROP = 5.0
 
 
-def _source_literals(path: Path) -> list:
-    """Decode the string literals of one C++ file, skipping comments.
-
-    Mirrors process_line()'s scanning rules, with one difference that matters
-    for counting: the block-comment state is carried across lines. process_line()
-    is called per line by apply_dict() and cannot carry it, so a literal that
-    sits on the closing line of a block comment is rewritten there but not
-    counted here. That only affects `total`, never which strings get translated.
-    """
-    text = path.read_text(encoding="utf-8", errors="replace")
+def _source_literals_from_text(text: str) -> list:
+    """Decode the string literals of already comment/#if-0-stripped C++ text."""
     out = []
     in_block = False
     for line in text.splitlines():
@@ -975,6 +1153,12 @@ def _source_literals(path: Path) -> list:
     return out
 
 
+def _source_literals(path: Path) -> list:
+    """Decode live string literals of one C++ file (skipping comments and #if 0)."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return _source_literals_from_text(strip_noncode(text))
+
+
 def _is_countable_literal(value: str) -> bool:
     """A literal that a translator could plausibly own.
 
@@ -1000,10 +1184,11 @@ def measure_coverage(menu: Path, dict_path: Path) -> dict:
     blobs = []
     runs = []
     for path in sorted(menu.glob("*.cpp")):
-        literals.update(_source_literals(path))
         text = path.read_text(encoding="utf-8", errors="replace")
-        blobs.append(text)
-        runs.extend([v for _, _, v in run] for run in scan_runs(text))
+        stripped = strip_noncode(text)
+        literals.update(_source_literals_from_text(stripped))
+        blobs.append(stripped)
+        runs.extend([v for _, _, v in run] for run in scan_runs(stripped))
     blob = "".join(blobs)
 
     countable = {v for v in literals if _is_countable_literal(v)}
@@ -1016,7 +1201,7 @@ def measure_coverage(menu: Path, dict_path: Path) -> dict:
         for i, j in _stretch_hits(parts, table):
             whole.add("".join(parts[i:j]))
             covered_set.update(part for part in parts[i:j] if part)
-    covered = len(covered_set)
+    covered = len(covered_set & countable)
 
     total = len(countable)
     percent = (100.0 * covered / total) if total else 0.0
@@ -1245,15 +1430,16 @@ def write_drift_report(menu: Path, dict_path: Path, out_path: Path,
     blobs, units, n_log = [], [], 0
     for path in sorted(menu.glob("*.cpp")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        blobs.append(text)
-        for run in scan_runs(text):
+        stripped = strip_noncode(text)
+        blobs.append(stripped)
+        for run in scan_runs(stripped):
             start = run[0][0]
-            line_no = text.count("\n", 0, start) + 1
-            prefix = text[text.rfind("\n", 0, start) + 1:start]
+            line_no = stripped.count("\n", 0, start) + 1
+            prefix = stripped[stripped.rfind("\n", 0, start) + 1:start]
             if PREPROC_RE.match(prefix):
                 continue
             units.append((f"{path.name}:{line_no}", [v for _, _, v in run],
-                          bool(LOG_CALL_RE.search(text[max(0, start - 200):start]))))
+                          bool(LOG_CALL_RE.search(stripped[max(0, start - 200):start]))))
     blob = "".join(blobs)
     stretches = _stretches([parts for _, parts, _ in units])
     live = {k for k in table if f'"{encode_c(k)}"' in blob or k in stretches}
@@ -1451,7 +1637,7 @@ def main() -> int:
     try:
         total = 0
         injected = set()
-        values = set(DICT.values())
+        values = set(DICT.values()) | {dst for _, _, _, _, dst in CONTEXT_OVERRIDES}
         for f in sorted(MENU.glob("*.cpp")):
             n = apply_dict(f)
             total += n

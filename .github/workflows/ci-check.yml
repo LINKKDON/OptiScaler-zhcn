@@ -19,12 +19,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -48,6 +48,9 @@ jobs:
 
       - name: Issue reporter self test
         run: python3 tools_cn/selftests/run_issue_selftest.py
+
+      - name: INI localizer, release notes, and Light/decode edge self test
+        run: python3 tools_cn/selftests/run_ini_notes_selftest.py
 
       - name: verify_binary.py manifest mode self test
         # The builds no longer name fixed sentences: they hand over the list of
@@ -187,50 +190,7 @@ jobs:
             --out "$tmp/sample.ini" --check
 
       - name: Validate the ini comment dictionary shape
-        run: |
-          python3 - <<'PY'
-          import json
-          import pathlib
-          import sys
-
-          # The comment dictionary is read-only here: this job never writes it.
-          # It only asserts the shape split_comment() relies on - every key must
-          # be the comment body with no surrounding whitespace, because the
-          # ";   " prefix and any trailing spaces are restored from the line
-          # itself, not from the dictionary.
-          path = pathlib.Path('tools_cn/dict_ini.json')
-          raw = path.read_bytes()
-          problems = []
-          if raw.startswith(b'\xef\xbb\xbf'):
-              problems.append('file has a UTF-8 BOM')
-          try:
-              table = json.loads(raw.decode('utf-8'))
-          except (UnicodeDecodeError, ValueError) as exc:
-              print(f'{path}: not valid JSON: {exc}', file=sys.stderr)
-              sys.exit(1)
-          if not isinstance(table, dict):
-              print(f'{path}: must contain a JSON object', file=sys.stderr)
-              sys.exit(1)
-          for key, value in table.items():
-              if not isinstance(value, str):
-                  problems.append(f'{key!r}: value is not a string')
-                  continue
-              if key != key.strip():
-                  problems.append(f'{key!r}: key has leading/trailing whitespace')
-              if value != value.strip():
-                  problems.append(f'{key!r}: value has leading/trailing whitespace')
-              if not key.strip():
-                  problems.append('empty key')
-              if not value.strip():
-                  problems.append(f'{key!r}: empty value')
-              for field, text in (('key', key), ('value', value)):
-                  if '\n' in text or '\r' in text:
-                      problems.append(f'{key!r}: {field} contains a newline')
-          for line in problems[:20]:
-              print(line, file=sys.stderr)
-          print(f'{path}: {len(table)} entries, {len(problems)} shape problem(s)')
-          sys.exit(1 if problems else 0)
-          PY
+        run: python3 tools_cn/localize_ini.py --check-dict --dict tools_cn/dict_ini.json
 
       - name: Check the coverage baseline is well-formed
         run: |

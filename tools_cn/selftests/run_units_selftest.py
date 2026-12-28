@@ -91,8 +91,8 @@ with tempfile.TemporaryDirectory() as tmp:
     data = L.measure_coverage(menu, dict_path)
     check(data["whole_sentence_keys"] == 2,
           f"coverage sees 2 whole-sentence keys (got {data['whole_sentence_keys']})")
-    check(data["translated"] == 6,
-          f"whole-sentence keys count as the fragments they cover (got {data['translated']})")
+    check(data["translated"] == 4,
+          f"whole-sentence keys count only countable covered fragments (got {data['translated']})")
 
     report = Path(tmp) / "drift.md"
     todo_path = Path(tmp) / "todo.json"

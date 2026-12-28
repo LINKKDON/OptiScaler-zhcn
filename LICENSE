@@ -42,8 +42,9 @@ GPL-3.0 全文
   * 本仓库只提供汉化补丁（源码替换 + 字体注入 + 编译打包），
     **不主张对上游作品的任何额外权利，也不改变上游的许可条件**。
   * 按 GPL-3.0 第 6 条（对应源码的提供义务），本仓库的每个 Release
-    都同时附带构建所用上游 commit 的完整源码快照 `corresponding-source.zip`
-    与子模块版本清单 `submodules.txt`。
+    都附带对应源码指针：`SOURCE.md`（上游地址、构建 commit、子模块及复现步骤）、
+    `overlay.patch`（汉化补丁）、`submodules.txt`、`submodule-shas.txt` 与
+    `upstream-sha.txt`。
 
 第三方组件
 ----------

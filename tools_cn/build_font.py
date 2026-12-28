@@ -85,6 +85,31 @@ def collect_chars(dict_path: Path) -> tuple[set[str], int]:
     else:
         print(f"  ! missing dict, skipped: {dict_path}")
 
+    # Include context-specific override targets from the tool's own localize.py
+    # (never from dict_path.parent, since --dict may point elsewhere) so characters
+    # used only in call-site overrides are never omitted from the font subset.
+    localize_py = HERE / "localize.py"
+    if not localize_py.is_file():
+        raise RuntimeError(f"missing tool module required for CONTEXT_OVERRIDES: {localize_py}")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_opti_localize_chars", localize_py)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not create import spec for {localize_py}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    overrides = getattr(mod, "CONTEXT_OVERRIDES", None)
+    if overrides is None:
+        raise RuntimeError(f"{localize_py} does not expose CONTEXT_OVERRIDES")
+    before_ov = len(chars)
+    for entry in overrides:
+        dst = entry[-1]
+        for ch in dst:
+            if ord(ch) >= 0x20:
+                chars.add(ch)
+    if len(chars) > before_ov:
+        print(f"  CONTEXT_OVERRIDES: +{len(chars) - before_ov} new chars")
+
     before = len(chars)
     scanned = 0
     if MENU is not None and MENU.is_dir():
@@ -186,15 +211,14 @@ def stb_compress(inp: bytes) -> bytes:
                 cand = prev[cand]
                 tries += 1
                 continue
-            if True:
-                ln = 0
-                while ln < MAX_MATCH and i + ln < n and inp[cand + ln] == inp[i + ln]:
-                    ln += 1
-                if ln > best_len:
-                    best_len = ln
-                    best_dist = dist
-                    if ln >= 258:
-                        break
+            ln = 0
+            while ln < MAX_MATCH and i + ln < n and inp[cand + ln] == inp[i + ln]:
+                ln += 1
+            if ln > best_len:
+                best_len = ln
+                best_dist = dist
+                if ln >= MAX_MATCH:
+                    break
             cand = prev[cand]
             tries += 1
 
@@ -464,78 +488,76 @@ def run_build(src: Path, index: int, dict_path: Path, out_dir: Path,
     from fontTools import subset as ftsubset
     from fontTools.ttLib import TTFont
 
+    import shutil
+
     tmpdir = Path(tempfile.mkdtemp(prefix="cjkfont-"))
     subset_path = ttf_out if ttf_out else tmpdir / "cjk_subset.ttf"
 
-    print(f"[2/5] subsetting {src.name} (index {index}) -> {subset_path.name}")
-    options = ftsubset.Options()
-    options.layout_features = ["*"]
-    options.name_IDs = ["*"]
-    options.name_legacy = True
-    options.notdef_outline = True
-    options.recalc_bounds = True
-    options.drop_tables = []
+    try:
+        print(f"[2/5] subsetting {src.name} (index {index}) -> {subset_path.name}")
+        options = ftsubset.Options()
+        options.layout_features = ["*"]
+        options.name_IDs = ["*"]
+        options.name_legacy = True
+        options.notdef_outline = True
+        options.recalc_bounds = True
+        options.drop_tables = []
 
-    # fontTools' subset.load_font() has no fontNumber argument, so a TrueType
-    # Collection has to be reduced to a single face first.
-    flat = src
-    if src.suffix.lower() in (".ttc", ".otc"):
-        flat = tmpdir / f"{src.stem}-face{index}.ttf"
-        face = TTFont(str(src), fontNumber=index, lazy=False)
-        face.save(str(flat))
-        face.close()
-        print(f"      extracted face {index} -> {flat.name}")
+        # fontTools' subset.load_font() has no fontNumber argument, so a TrueType
+        # Collection has to be reduced to a single face first.
+        flat = src
+        if src.suffix.lower() in (".ttc", ".otc"):
+            flat = tmpdir / f"{src.stem}-face{index}.ttf"
+            with TTFont(str(src), fontNumber=index, lazy=False) as face:
+                face.save(str(flat))
+            print(f"      extracted face {index} -> {flat.name}")
 
-    font = ftsubset.load_font(str(flat), options)
-    subsetter = ftsubset.Subsetter(options=options)
-    subsetter.populate(unicodes={ord(c) for c in chars})
-    subsetter.subset(font)
-    subset_path.parent.mkdir(parents=True, exist_ok=True)
-    ftsubset.save_font(font, str(subset_path), options)
-    font.close()
-    ttf = subset_path.read_bytes()
-    print(f"      {subset_path}: {len(ttf)} bytes")
+        with ftsubset.load_font(str(flat), options) as font:
+            subsetter = ftsubset.Subsetter(options=options)
+            subsetter.populate(unicodes={ord(c) for c in chars})
+            subsetter.subset(font)
+            subset_path.parent.mkdir(parents=True, exist_ok=True)
+            ftsubset.save_font(font, str(subset_path), options)
+        ttf = subset_path.read_bytes()
+        print(f"      {subset_path}: {len(ttf)} bytes")
 
-    print("[3/5] verifying coverage")
-    rc = coverage_report(subset_path, 0, chars)
-    if rc != 0:
-        print("ERROR: subset is missing glyphs, refusing to emit a broken header",
-              file=sys.stderr)
-        if not ttf_out:
-            for p in tmpdir.glob("*"):
-                p.unlink(missing_ok=True)
-            tmpdir.rmdir()
-        return 1
+        print("[3/5] verifying coverage")
+        rc = coverage_report(subset_path, 0, chars)
+        if rc != 0:
+            print("ERROR: subset is missing glyphs, refusing to emit a broken header",
+                  file=sys.stderr)
+            return 1
 
-    print("[4/5] stb_compress")
-    blob = stb_compress(ttf)
-    print(f"      {len(ttf)} -> {len(blob)} bytes (ratio {len(blob)/len(ttf):.3f})")
+        print("[4/5] stb_compress")
+        blob = stb_compress(ttf)
+        print(f"      {len(ttf)} -> {len(blob)} bytes (ratio {len(blob)/len(ttf):.3f})")
 
-    print("[5/5] round-trip + emit header")
-    back = stb_decompress(blob)
-    if back != ttf:
-        print("      ERROR: round-trip mismatch", file=sys.stderr)
-        return 1
-    header = out_dir / "CJK_Compressed.h"
-    write_header(blob, header, symbol="cjk", source_name=src.name)
-    print(f"      {header}: {header.stat().st_size} bytes")
-    print(f"      cjk_compressed_size = {len(blob)}")
-    print(f"      cjk_compressed_data[{len(blob)}]")
+        print("[5/5] round-trip + emit header")
+        back = stb_decompress(blob)
+        if back != ttf:
+            print("      ERROR: round-trip mismatch", file=sys.stderr)
+            return 1
+        header = out_dir / "CJK_Compressed.h"
+        write_header(blob, header, symbol="cjk", source_name=src.name)
+        print(f"      {header}: {header.stat().st_size} bytes")
+        print(f"      cjk_compressed_size = {len(blob)}")
+        print(f"      cjk_compressed_data[{len(blob)}]")
 
-    # Re-open the decompressed bytes with fontTools to make sure the emitted
-    # blob is a font stb_truetype can actually read.
-    import io
+        # Re-open the decompressed bytes with fontTools to make sure the emitted
+        # blob is a font stb_truetype can actually read.
+        import io
 
-    from fontTools.ttLib import TTFont as FT
+        from fontTools.ttLib import TTFont as FT
 
-    FT(io.BytesIO(back)).getBestCmap()
-    print("      decompressed blob parses as a valid font")
-
-    if not ttf_out:
-        for p in tmpdir.glob("*"):
-            p.unlink(missing_ok=True)
-        tmpdir.rmdir()
-    return 0
+        with FT(io.BytesIO(back)) as parsed:
+            parsed.getBestCmap()
+        print("      decompressed blob parses as a valid font")
+        return 0
+    finally:
+        try:
+            shutil.rmtree(tmpdir)
+        except OSError as exc:
+            print(f"WARNING: failed to remove temp dir {tmpdir}: {exc}", file=sys.stderr)
 
 
 def main() -> int:

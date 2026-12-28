@@ -18,11 +18,11 @@
 | `zh-cn-OptiScaler_…` | `Build Chinese (Auto)`，每天检查上游，有新提交才构建 | 无 |
 | `zh-cn-signed-OptiScaler_…` | `Build Chinese (Signed)`，手动触发 | 自签名 |
 
-签名版用构建时临时生成的自签名证书（`CN=OptiScaler-zhcn (community build)`），私钥随 runner 销毁。Windows 显示「未知发布者」是正常的；想确认来源，核对 Release 页面的 SHA256 即可。
+签名版用构建时临时生成的不可导出自签名证书（`CN=OptiScaler-zhcn (community build)`），私钥在签名后立即删除并随 runner 销毁。Windows 显示「未知发布者」是正常的；想确认文件完整性，核对 Release 附件中的 `SHA256SUMS.txt`（同时包含 `.7z` 压缩包与解压后 `OptiScaler.dll` 的 SHA256）即可。
 
 ## 汉化范围与已知限制
 
-- **菜单**：翻译 `OptiScaler/menu/*.cpp` 的 UI 字面量，当前覆盖率 **77.9%**（1566 / 2010，上游 master `43c528c`；门禁基线 1566，见 `tools_cn/coverage-baseline.json`）。没跟上的显示英文。
+- **菜单**：翻译 `OptiScaler/menu/*.cpp` 的 UI 字面量，当前覆盖率 **77.3%**（1554 / 2010，上游 master `43c528c`；门禁基线 1554，见 `tools_cn/coverage-baseline.json`，分子与分母均已排除注释、`#if 0` 分支与不可计数字面量）。没跟上的显示英文。
 - **运行时填入的内容**（`{}` / `%s` 处的后端名等）和用 `+` 拼接的串只能逐段翻译或保留英文。
 - **ini 只译注释**，key、`[Section]`、取值不动。
 - overlay 提示、后端日志不翻译；overlay 被换了字体时中文会显示方块。
@@ -90,6 +90,7 @@ optiscaler/OptiScaler（上游，GPL-3.0）
 | Upstream watch | 每天 05:00 UTC / 手动 | 轻量检测，维护 `upstream-drift` Issue |
 | Build Chinese (Auto) | 每天 06:00 UTC / 手动 | 上游有新提交就编译并发布未签名版 |
 | Build Chinese (Signed) | 手动 | 同上，外加自签名 |
+| Build Chinese (Reusable) | 由以上两者调用 | 统一的构建、校验、可选签名与发布流程（`_build_zhcn_reusable.yml`） |
 | CI | push / PR | 离线自检：语法、自测、字典与 ini 校验、YAML、TAB/BOM/CRLF |
 
 两个构建工作流的手动输入：`upstream_ref` 留空构建 master，填 tag（如 `v0.9.4`）构建旧版本；`force` 强制重建已发布过的 commit。注意 `v10.0.0-pre1` 是版本号，不是 tag。
@@ -155,7 +156,7 @@ tools_cn/
 
 本仓库的脚本、工作流与文档以 **GPL-3.0** 发布，见 [LICENSE](LICENSE)。
 
-OptiScaler 版权归上游作者所有，本仓库产出的 `OptiScaler.dll` 是其衍生作品，同样以 GPL-3.0 发布。按 GPL-3.0 第 6 条，每个 Release 附带对应源码指针：`SOURCE.md`（上游地址、构建 commit、子模块及复现步骤）、`overlay.patch`（汉化补丁）、`submodules.txt`、`submodule-shas.txt`、`upstream-sha.txt`。本仓库不主张对上游作品的任何额外权利。
+OptiScaler 版权归上游作者所有，本仓库产出的 `OptiScaler.dll` 是其衍生作品，同样以 GPL-3.0 发布。按 GPL-3.0 第 6 条，每个 Release 附带对应源码指针：`SOURCE.md`（上游地址、构建 commit、子模块及复现步骤）、`overlay.patch`（汉化补丁）、`submodules.txt`、`submodule-shas.txt`、`upstream-sha.txt` 与校验清单 `SHA256SUMS.txt`。本仓库不主张对上游作品的任何额外权利。
 
 ## 字体许可
 

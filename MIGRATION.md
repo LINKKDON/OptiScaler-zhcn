@@ -67,7 +67,8 @@
 LINKKDON/OptiScaler-zhcn        <- 本仓库，只有工具 + 工作流 + 文档
 ├── .github/workflows/
 │   ├── build_zhcn.yml           定时检查上游 + 编译 + 发布（未签名）
-│   ├── build_zhcn_signed.yml    手动触发，SignPath 签名后发布
+│   ├── build_zhcn_signed.yml    手动触发，临时自签名后发布
+│   ├── _build_zhcn_reusable.yml 供上面两个工作流共用的构建与发布逻辑
 │   └── ci-check.yml             push/PR 时秒级自检
 ├── tools_cn/
 │   ├── build_font.py            字体子集化 + stb 压缩 + 生成字体头
@@ -87,19 +88,19 @@ LINKKDON/OptiScaler-zhcn        <- 本仓库，只有工具 + 工作流 + 文档
 | 生成物 `CJK_Compressed.h` | 提交进仓库 1.38 MB | **不进仓库**，每构建现场生成 |
 | 同步上游 | `git merge --ff-only`（恒失败） | 天然同步，每次构建都是最新 master |
 | clang-format | 14/14 红 | 上游源码格式不受影响（本地化只在 CI 里做，不回写上游仓库） |
-| 产物 | 整个 `a/` 目录 | 只有 `OptiScaler.dll` + `OptiScaler.ini` 两个文件 |
+| 产物 | 整个 `a/` 目录 | 覆盖文件 `OptiScaler.dll` + `OptiScaler.ini`（归档另附 `OFL-NotoSansSC.txt` 字体许可证，共 3 个文件） |
 | 构造上游版本可追溯 | 无 | Release notes 里有 `upstream-sha` / `upstream-version` |
-| GPL 对应源码 | 未提供 | 每个 Release 附 `corresponding-source.zip` + `submodules.txt` |
+| GPL 对应源码 | 未提供 | 每个 Release 附 `SOURCE.md` + `overlay.patch` + `submodules.txt` + `submodule-shas.txt` + `upstream-sha.txt` |
 
 ### 为什么不 fork 了
 
 上游一更新，瘦仓库不需要任何同步动作。汉化逻辑全部是**构建期注入**：拉最新上游 → 生成字体头 → 替换字面量 → 编译 → 发版。上游改了什么代码都不影响本仓库的文件，除非 `OptiScaler/menu/*.cpp` 的字符串结构变了（那时改字典即可）。
 
-### 产物为什么只剩两个文件
+### 产物为什么只剩两个覆盖文件（归档三个文件）
 
 旧产物打包整个 `x64\Release\a\*.*`，其中大部分是原样复制过来的上游二进制（`Licenses/`、`setup_windows.bat`、`D3D12_OptiScaler.dll`、各后端 dll 等）。这些本就没变，重复分发只会让用户困惑「哪些该覆盖」。
 
-现在明确它是**覆盖补丁**：只要 `OptiScaler.dll`（汉化）和 `OptiScaler.ini`（只翻注释）。其余文件由用户从上游官方包获取。
+现在明确它是**覆盖补丁**：需要覆盖游戏目录的只有 `OptiScaler.dll`（汉化）和 `OptiScaler.ini`（只翻注释），压缩包内另附 `OFL-NotoSansSC.txt` 作为字体许可证存档。其余文件由用户从上游官方包获取。
 
 ---
 
@@ -139,14 +140,13 @@ git push -u origin main
 - 不迁移旧附件：那批产物是基于 152 提交前的上游，且带 49 字符缺失的豆腐块问题，迁过来只会误导用户。
 - 如需彻底清理，用 `gh release delete <tag> --yes --cleanup-tag`（在旧仓库目录里执行，或设 `GH_REPO=LINKKDON/OptiScaler`）。
 
-### 4. SignPath 重新绑定
+### 4. 签名方案（已由 SignPath 切换为构建期自签名）
 
-旧 fork 的 SignPath 绑定（organization `d62571e9-818a-4296-bf46-46db55b1a44e`、policy id `08634ea0-3ec2-46df-8a03-755a138a1565`）是**绑定在旧仓库上的**，不会自动跟到新仓库。
+历史说明：旧 fork 曾使用 SignPath，迁移初期曾计划在新仓库重新绑定；但当前实现已改为在 `build_zhcn_signed.yml`（调用 `_build_zhcn_reusable.yml`）中于 runner 临时生成不可导出的自签名代码签名证书，直接通过 `Cert:\CurrentUser\My` + `/sha1` 调用 `signtool` 签名并在 `finally` 中删除临时证书。
 
-1. 登录 SignPath，为 `LINKKDON/OptiScaler-zhcn` 创建/关联 project 与 signing policy。
-2. 在新仓库 Settings → Secrets and variables → Actions 添加 `SIGNPATH_API_TOKEN`。
-3. 更新 `.github/workflows/build_zhcn_signed.yml` 顶部 `env:` 里的 `SIGNPATH_ORGANIZATION_ID`、`SIGNPATH_PROJECT_SLUG`、`SIGNPATH_POLICY_SLUG`、`SIGNPATH_POLICY_ID`。
-4. **重新绑定完成前，签名工作流会失败**。这是刻意的：绝不能静默回退到未签名产物，那样用户会以为拿到的是签名版。
+- 无需配置 `SIGNPATH_API_TOKEN` 或外部组织/策略 ID。
+- 私钥不会导出为 `.pfx` 文件，也不会经由 `GITHUB_OUTPUT` 传递。
+- Windows 会显示「未知发布者」（自签名证书的预期行为）；完整性可通过 Release 附件 `SHA256SUMS.txt` 校验。
 
 ### 5. 迁移后回归检查
 
@@ -158,7 +158,7 @@ git push -u origin main
 - [ ] `localize_ini.py --check` 通过
 - [ ] MSBuild 成功，`src/x64/Release/a/` 里有两个文件
 - [ ] `.7z` 里就是平铺的三个文件（`OptiScaler.dll`、`OptiScaler.ini`、`OFL-NotoSansSC.txt`）
-- [ ] Release notes 含 `upstream-sha`，附件含 `corresponding-source.zip`、`submodules.txt`
+- [ ] Release notes 含 `upstream-sha`，附件含 `SHA256SUMS.txt`、`SOURCE.md`、`overlay.patch`、`submodules.txt`、`submodule-shas.txt`、`upstream-sha.txt`
 - [ ] 再触发一次（`force` 不勾）—— 应被 skip 逻辑拦住，秒级结束
 
 ---
@@ -166,6 +166,6 @@ git push -u origin main
 ## 四、遗留问题
 
 - **字体许可（已解决）**：原先内嵌的是 Microsoft YaHei 子集，与 GPL-3.0 公开分发存在灰区。现已换成 **Noto Sans SC Regular（SIL OFL 1.1）** 的子集 `tools_cn/noto_cjk.ttf`，许可证全文随仓库提交在 `tools_cn/OFL-NotoSansSC.txt`，`fsType = 0x0000`，不再有分发限制。`build_font.py` 也不再回退到系统字体，只接受随仓库提交的子集或显式 `--source`。
-- **`dict_ini.json` 覆盖上游全部注释**：上游 `OptiScaler.ini` 有 902 条注释行、696 个唯一 key，字典已全部收录；上游若新增注释，未命中的行会原样保留英文，`--report` 可统计未命中数，`--lint-dict` 可反向检查字典里有没有已经过时的 key。
+- **`dict_ini.json` 覆盖上游全部注释**：上游 `OptiScaler.ini`（`43c528c9`）有 987 条有效注释行、777 个唯一 key，字典已全部收录；上游若新增注释，未命中的行会原样保留英文，`--report` 可统计未命中数，`--lint-dict` 可反向检查字典里有没有已经过时的 key。
 - **`std::format` 动态拼接文案**：字典无法整串匹配，这部分永远翻不到。要彻底解决需要改上游代码引入 `tr()` 类接口，属于上游的事。
 - **版本号来源容错**：上游不同快照的 `resource.h` 位置/是否存在不一致，工作流找不到那四个宏时会退回用 `git describe` 派生的文件名并打 `::warning::`，不会卡死构建。

@@ -25,6 +25,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 for _stream in (sys.stdout, sys.stderr):
@@ -72,29 +73,30 @@ def fit(body: str, marker: str = "") -> str:
 def cmd_open(a) -> int:
     marker = re.sub(r"\s+", "_", a.marker.strip())
     body = fit(Path(a.body_file).read_text(encoding="utf-8-sig"), marker)
-    tmp = Path(a.body_file).with_suffix(".issue.md")
-    tmp.write_text(body, encoding="utf-8", newline="\n")
-    # No --force: a label a maintainer recoloured or re-described on the web is
-    # left alone. create fails harmlessly when the label already exists (or on
-    # an old gh / missing permission), and that must not stop the issue itself
-    # from being filed.
-    gh("label", "create", a.label, "--color", a.color, "--description",
-       a.description, check=False)
-    issue = find_issue(a.label, a.title)
-    if issue is None:
-        url = gh("issue", "create", "--title", a.title, "--label", a.label,
-                 "--body-file", str(tmp)).stdout.strip()
-        print(f"opened {url}")
+    with tempfile.TemporaryDirectory(prefix="report-issue-") as td:
+        tmp = Path(td) / "issue.md"
+        tmp.write_text(body, encoding="utf-8", newline="\n")
+        # No --force: a label a maintainer recoloured or re-described on the web is
+        # left alone. create fails harmlessly when the label already exists (or on
+        # an old gh / missing permission), and that must not stop the issue itself
+        # from being filed.
+        gh("label", "create", a.label, "--color", a.color, "--description",
+           a.description, check=False)
+        issue = find_issue(a.label, a.title)
+        if issue is None:
+            url = gh("issue", "create", "--title", a.title, "--label", a.label,
+                     "--body-file", str(tmp)).stdout.strip()
+            print(f"opened {url}")
+            return 0
+        number = str(issue["number"])
+        old = MARKER_RE.search(issue.get("body") or "")
+        gh("issue", "edit", number, "--body-file", str(tmp))
+        print(f"updated the body of issue #{number}")
+        if marker and (old is None or old.group(1) != marker):
+            gh("issue", "comment", number, "--body",
+               a.comment or f"情况有变化（`{marker}`），正文已更新。")
+            print(f"commented on issue #{number}: marker {old.group(1) if old else '-'} -> {marker}")
         return 0
-    number = str(issue["number"])
-    old = MARKER_RE.search(issue.get("body") or "")
-    gh("issue", "edit", number, "--body-file", str(tmp))
-    print(f"updated the body of issue #{number}")
-    if marker and (old is None or old.group(1) != marker):
-        gh("issue", "comment", number, "--body",
-           a.comment or f"情况有变化（`{marker}`），正文已更新。")
-        print(f"commented on issue #{number}: marker {old.group(1) if old else '-'} -> {marker}")
-    return 0
 
 
 def cmd_close(a) -> int:

@@ -12,7 +12,7 @@ OptiScaler 简体中文汉化补丁（社区非官方，**已签名**版本）�
 > **签名说明**：本产物使用构建流水线内**即时生成的自签名代码签名证书**
 > （`CN=OptiScaler-zhcn (community build)`，有效期 2 年，仅用于本次构建，不对外提供私钥）。
 > Windows 会显示「未知发布者」，SmartScreen 也可能拦截 —— 这是自签名证书的预期行为，
-> 不是文件损坏。若要确认文件完整性，请核对 Release 里的 SHA256，或用
+> 不是文件损坏。若要确认文件完整性，请核对 Release 附件里的 `SHA256SUMS.txt`，或用
 > `Get-AuthenticodeSignature` 查看签名者。如需受信任的签名，可自行用 `signtool` 重签，
 > 或改用未签名的 `zh-cn-OptiScaler_*` 版本。
 
@@ -36,8 +36,8 @@ upstream-version: {{UPSTREAM_DESCRIBE}}
 {{COVERAGE}}
 
 这是「本版字典还能命中上游多少条可译字面量」的实测值。上游改动菜单措辞后，未跟进的
-条目会退回英文，所以这个数字会随上游漂移；构建脚本会在它相对基线一次掉超过 20 条时
-直接失败，掉 1–20 条时只报警。
+条目会退回英文，所以这个数字会随上游漂移；构建脚本会在它相对基线一次掉超过 {{MAX_DROP}} 条时
+直接失败，掉 1–{{MAX_DROP}} 条时只报警。
 
 ## 签名 / Signature
 
@@ -48,10 +48,13 @@ upstream-version: {{UPSTREAM_DESCRIBE}}
 | 有效期 | 2 年（自本次构建起算） |
 | 私钥 | 仅存在于本次构建的 runner 上，构建结束即销毁 |
 
-签名步骤在 `build_zhcn_signed.yml` 里用 `New-SelfSignedCertificate` + `Export-PfxCertificate`
-生成证书，再用 Windows SDK 自带的 `signtool.exe` 签名，最后用 `Get-AuthenticodeSignature`
-断言签名确实存在（`Status` 不得为 `NotSigned`，`SignerCertificate` 不得为空）。
-`NotTrusted` 是自签名证书在未安装该证书的机器上的预期状态，不判为失败。
+签名步骤在 `_build_zhcn_reusable.yml`（由 `build_zhcn_signed.yml` 调用）里用
+`New-SelfSignedCertificate` 生成不可导出的临时证书（存放于 `Cert:\CurrentUser\My`），
+直接通过 `/sha1` 调用 Windows SDK 自带的 `signtool.exe` 签名，并在 `finally` 中连同关联私钥一并删除（`-DeleteKey`）
+（不导出 `.pfx`，不传递私钥密码）。最后用 `Get-AuthenticodeSignature` 与
+`verify_signature.py` 断言签名确实存在（`Status` 不得为 `NotSigned`，`SignerCertificate`
+不得为空且指纹与本次临时证书一致，`Status` 不得为 `HashMismatch` / `NotSupported`）。`NotTrusted` 是自签名证书在
+未安装该证书的机器上的预期状态，不判为失败。
 
 ## 许可证 / License
 
@@ -66,9 +69,10 @@ upstream-version: {{UPSTREAM_DESCRIBE}}
 * `submodule-shas.txt` —— 实际参与构建的每个子模块路径与提交，
   若与上游记录的版本不一致会标注 `(recorded …, checked out …)`
 * `upstream-sha.txt` —— 构建时使用的上游 commit
+* `SHA256SUMS.txt` —— `.7z` 压缩包与解压后 `OptiScaler.dll` 的 SHA256 校验值
 
 之所以用指针而不是随包附带完整源码快照：本包的全部输入都是公开、不可变的 git 对象，
-按 commit + 补丁即可逐字节复现；而完整快照有 565 MB，其中约 500 MB 是两个 FidelityFX SDK
+按 commit + 补丁即可准确重建对应源码树（临时自签名证书、编译器版本与未固定依赖可能影响产物字节）；而完整快照有 565 MB，其中约 500 MB 是两个 FidelityFX SDK
 子模块里的预编译 DLL 与文档，它们并不参与编译。若将来某个 commit 变得不可达，会改回随包
 附带完整快照。
 

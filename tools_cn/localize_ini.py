@@ -121,6 +121,61 @@ def load_dict(path: Path) -> dict:
     return data
 
 
+def check_dict(path: Path) -> int:
+    """Validate dict_ini.json encoding, line endings, uniqueness and value types."""
+    if not path.exists():
+        print(f"ERROR: dictionary not found: {path}", file=sys.stderr)
+        return 1
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        print(f"ERROR: {path} has a UTF-8 BOM, expected none", file=sys.stderr)
+        return 1
+    if b"\r\n" in raw:
+        print(f"ERROR: {path} uses CRLF line endings, expected LF", file=sys.stderr)
+        return 1
+    dups: list[str] = []
+
+    def hook(pairs):
+        seen = set()
+        for k, _ in pairs:
+            if k in seen:
+                dups.append(k)
+            seen.add(k)
+        return dict(pairs)
+
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=hook)
+    except (UnicodeDecodeError, ValueError) as exc:
+        print(f"ERROR: {path} is not valid JSON: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(data, dict):
+        print(f"ERROR: {path} must contain a JSON object", file=sys.stderr)
+        return 1
+
+    bad = []
+    for k, v in data.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            bad.append(f"non-string entry: {k!r} -> {type(v).__name__}")
+        elif not k or not v.strip():
+            bad.append(f"empty key/value: {k!r} -> {v!r}")
+        elif k != k.strip():
+            bad.append(f"unstripped key: {k!r}")
+        elif v != v.strip():
+            bad.append(f"unstripped value for {k!r}")
+        elif "\n" in k or "\r" in k or "\n" in v or "\r" in v:
+            bad.append(f"newline in entry for {k!r}")
+    if dups:
+        print(f"FAIL exact duplicate keys ({len(dups)}): {dups[:10]}", file=sys.stderr)
+    if bad:
+        print(f"FAIL invalid entries ({len(bad)}):", file=sys.stderr)
+        for item in bad[:10]:
+            print(f"  {item}", file=sys.stderr)
+    if dups or bad:
+        return 1
+    print(f"ini dictionary check OK ({len(data)} entries): {path}")
+    return 0
+
+
 class Stats:
     def __init__(self) -> None:
         self.comments = 0
@@ -250,7 +305,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Translate the comments of OptiScaler.ini, leaving every "
                     "section header and key=value line byte-identical.")
-    ap.add_argument("--ini", type=Path, required=True, help="upstream OptiScaler.ini")
+    ap.add_argument("--ini", type=Path, help="upstream OptiScaler.ini")
     ap.add_argument("--dict", type=Path, default=DEFAULT_DICT,
                     help="comment dictionary (default: tools_cn/dict_ini.json)")
     ap.add_argument("--out", type=Path, help="output path (default: in place)")
@@ -260,9 +315,16 @@ def main() -> int:
                     help="print untranslated / rejected comment counts")
     ap.add_argument("--lint-dict", action="store_true",
                     help="verify that every dictionary key occurs in --ini")
+    ap.add_argument("--check-dict", action="store_true",
+                    help="validate dict_ini.json format and value types without an ini")
     ap.add_argument("--force", action="store_true",
                     help="apply translations even when markers do not match")
     args = ap.parse_args()
+
+    if args.check_dict:
+        return check_dict(args.dict)
+    if args.ini is None:
+        ap.error("--ini is required unless --check-dict is used")
 
     if not args.ini.exists():
         print(f"ERROR: ini not found: {args.ini}", file=sys.stderr)

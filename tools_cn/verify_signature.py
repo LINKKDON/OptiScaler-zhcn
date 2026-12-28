@@ -146,13 +146,17 @@ def check_win_certificate(buf: bytes, offset: int, size: int) -> int:
 
 
 def subject_present(buf: bytes, offset: int, length: int, subject: str) -> bool:
-    """Search the certificate blob for the subject.
+    """Heuristic search of the PKCS#7 certificate blob for the subject.
 
     A DN is stored in DER as a sequence of RDNs; the ``CN=`` prefix is display
     syntax and never appears in the encoding. So the value of each RDN is
     searched for, not the whole ``CN=...`` string. Each candidate is tried as
     ASCII/UTF-8 (PrintableString/UTF8String) and as UTF-16 big endian
     (BMPString), which covers the encodings a Windows certificate can use.
+
+    This is a byte-level structural check, not a full ASN.1/X.509 parser; on
+    Windows the preceding ``Get-AuthenticodeSignature`` call verifies the
+    signer certificate field and digest itself.
     """
     blob = buf[offset:offset + length]
     candidates = {subject}
@@ -266,19 +270,16 @@ def self_test() -> int:
     ]
 
     failures = 0
-    for name, data, expect, want in cases:
-        # Write to a BytesIO-backed path is not possible, so patch read_bytes by
-        # writing to a temp file next to this script's own directory.
-        tmp = Path(__file__).resolve().parent / "_selftest_image.bin"
-        try:
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="verify-sig-test-") as td:
+        tmp = Path(td) / "image.bin"
+        for name, data, expect, want in cases:
             tmp.write_bytes(data)
             got = verify(tmp, expect, quiet=True)
-        finally:
-            tmp.unlink(missing_ok=True)
-        ok = got == want
-        if not ok:
-            failures += 1
-        print(f"  [{'ok' if ok else 'FAIL'}] {name}: exit {got} (expected {want})")
+            ok = got == want
+            if not ok:
+                failures += 1
+            print(f"  [{'ok' if ok else 'FAIL'}] {name}: exit {got} (expected {want})")
 
     if failures:
         print(f"self test FAILED: {failures} case(s)", file=sys.stderr)
